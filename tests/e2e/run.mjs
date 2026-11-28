@@ -1,21 +1,43 @@
-// End-to-end test: drives the real extension in a real (headless) Firefox.
+// End-to-end test: drives the real extension in a real (headless) Firefox,
+// Chrome, or Edge.
 //
-//   npm run e2e
+//   npm run e2e               # Firefox (default)
+//   npm run e2e:chromium      # Chrome
+//   npm run e2e:edge          # Microsoft Edge
 //
 // Optional environment:
+//   SOUTHPAW_E2E_BROWSER      firefox | chromium | edge (overridden by --browser=...)
 //   SOUTHPAW_E2E_HEADED=1     watch it run
 //   SOUTHPAW_E2E_LINKS=file   JSON [{url, expect}] — also run the live
 //                             dead-link checker against these and compare
-//   FIREFOX_BIN=path          use a specific Firefox
+//   FIREFOX_BIN / CHROME_BIN / EDGE_BIN=path
 //
-// Uses a throwaway profile and download folder; your own Firefox profile,
+// Uses a throwaway profile and download folder; your own browser profile,
 // sessions and Downloads are never touched.
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, readdirSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { By, Key } from 'selenium-webdriver';
-import { BASE, buildAddon, cleanup, inPage, launch, makeTempDir, until } from './harness.mjs';
+import {
+  BASE as FIREFOX_BASE,
+  buildAddon,
+  buildChromiumAddon,
+  cleanup,
+  inPage,
+  launch,
+  launchChromium,
+  makeTempDir,
+  until,
+} from './harness.mjs';
+
+const argBrowser = process.argv.find((a) => a.startsWith('--browser='))?.split('=')[1];
+const target = (argBrowser || process.env.SOUTHPAW_E2E_BROWSER || 'firefox').toLowerCase();
+if (!['firefox', 'chromium', 'edge'].includes(target)) {
+  console.error(`Unknown --browser=${target}. Expected firefox, chromium, or edge.`);
+  process.exit(1);
+}
+const isFirefox = target === 'firefox';
 
 const tmp = makeTempDir();
 const profileDir = join(tmp, 'profile');
@@ -23,6 +45,7 @@ const downloadDir = join(tmp, 'downloads');
 const fixtures = join(tmp, 'fixtures');
 const results = [];
 let driver;
+let base = FIREFOX_BASE;
 
 async function step(name, fn) {
   const t0 = Date.now();
@@ -65,7 +88,7 @@ function writeFixtures() {
       return p;
     };
     const day = 86400;
-    const base = 1_720_000_000;
+    const baseTime = 1_720_000_000;
     const store = {
       windows: [{ tabs: [
         { entries: [{ url: 'https://example.com/old-entry', title: 'Old' }, { url: 'https://example.com/sm1', title: 'SM one' }], index: 2 },
@@ -80,13 +103,13 @@ function writeFixtures() {
       checks: [{ url: 'https://example.com/a1', status: 'dead', httpCode: 404, checkedAt: 1_700_000_000_000 }],
     });
     return {
-      older: put('backup - old.mysessions', JSON.stringify(older), base),
+      older: put('backup - old.mysessions', JSON.stringify(older), baseTime),
       // A byte-identical copy of the newest backup, as the old add-on produced by the thousand.
-      newer: put('backup - new.mysessions', JSON.stringify(newer), base + day),
-      dupe: put('backup - new (copy).mysessions', JSON.stringify(newer), base + day + 60),
-      sm: put('before the trip.session', sm, base),
-      junk: put('notes.txt', 'this is not a session file', base),
-      state: put('analyzer-state.json', state, base + 2 * day),
+      newer: put('backup - new.mysessions', JSON.stringify(newer), baseTime + day),
+      dupe: put('backup - new (copy).mysessions', JSON.stringify(newer), baseTime + day + 60),
+      sm: put('before the trip.session', sm, baseTime),
+      junk: put('notes.txt', 'this is not a session file', baseTime),
+      state: put('analyzer-state.json', state, baseTime + 2 * day),
     };
   }
 }
@@ -114,11 +137,26 @@ const dbState = () => inPage(driver, `
 const saved = async () => (await dbState()).filter((s) => s.kind === 'saved' && !s.deletedAt);
 const byName = async (name) => (await dbState()).find((s) => s.name === name);
 const liveTabs = () => inPage(driver, `
+  const { unwrapLazyUrl } = await import(browser.runtime.getURL('lib/capture.js'));
   const tabs = await browser.tabs.query({});
-  return tabs.map((t) => ({ id: t.id, url: t.url, windowId: t.windowId, discarded: !!t.discarded, pinned: t.pinned, active: t.active, groupId: t.groupId ?? -1, title: t.title }));
+  return tabs.map((t) => {
+    const rawUrl = t.url || t.pendingUrl || '';
+    const unwrapped = unwrapLazyUrl(rawUrl);
+    return {
+      id: t.id,
+      url: unwrapped ? unwrapped.url : rawUrl,
+      rawUrl,
+      windowId: t.windowId,
+      discarded: !!t.discarded,
+      pinned: t.pinned,
+      active: t.active,
+      groupId: t.groupId ?? -1,
+      title: t.title,
+    };
+  });
 `);
 const manager = async (hash = '') => {
-  await driver.get(`${BASE}/pages/manager.html${hash}`);
+  await driver.get(`${base}/pages/manager.html${hash}`);
   await until(() => exists('#head h2'), { what: 'manager page' });
 };
 const waitToast = (re) => until(async () => {
@@ -143,13 +181,24 @@ const selectSession = async (name) => {
 };
 const closeExtraWindows = async () => {
   await inPage(driver, `
-    const me = (await browser.tabs.getCurrent()).windowId;
-    for (const w of await browser.windows.getAll()) if (w.id !== me) await browser.windows.remove(w.id);
-    const mine = await browser.tabs.query({ windowId: me });
     const self = (await browser.tabs.getCurrent()).id;
-    await browser.tabs.remove(mine.filter((t) => t.id !== self).map((t) => t.id));
+    const all = await browser.tabs.query({});
+    const drop = all.filter((t) => t.id !== self).map((t) => t.id);
+    if (drop.length) await browser.tabs.remove(drop);
   `);
+  await until(async () => (await liveTabs()).length === 1, { what: 'extra windows to close' });
 };
+
+/** Start either Firefox or Chromium/Edge with the extension loaded. */
+async function startBrowser(addonPath) {
+  if (isFirefox) {
+    base = FIREFOX_BASE;
+    return launch({ addon: addonPath, profileDir, downloadDir });
+  }
+  const res = await launchChromium({ addonDir: addonPath, profileDir, downloadDir, browser: /** @type {'chromium' | 'edge'} */ (target) });
+  base = res.base;
+  return res.driver;
+}
 
 // ---- scenario --------------------------------------------------------------------------
 
@@ -249,13 +298,28 @@ async function phaseA(files) {
     const before = await liveTabs();
     await selectSession('gamma');
     await click('#head .split .btn.primary');
-    await until(async () => (await liveTabs()).length === before.length + 2, { what: 'two new tabs' });
-    const added = (await liveTabs()).filter((t) => !before.some((b) => b.id === t.id));
+    const added = await until(async () => {
+      const now = (await liveTabs()).filter((t) => !before.some((b) => b.id === t.id));
+      return now.length === 2
+        && now.filter((t) => t.discarded).length === 1
+        && now.every((t) => t.url.startsWith('https://example.com/')) ? now : null;
+    }, { what: 'two new tabs (one unloaded)' });
     assert.deepEqual(added.map((t) => t.url).sort(), ['https://example.com/g1', 'https://example.com/shared']);
     assert.equal(new Set(added.map((t) => t.windowId)).size, 1);
     assert.notEqual(added[0].windowId, before[0].windowId, 'opened in a new window');
     assert.equal(added.filter((t) => t.discarded).length, 1, 'only the visible tab is loaded');
     assert.equal(added.filter((t) => t.active).length, 1);
+    if (!isFirefox) {
+      // On Chromium, verify the unloaded tab keeps its saved title and loads the real URL when visited.
+      const unloaded = added.find((t) => t.discarded);
+      assert.equal(unloaded.title, 'gamma tab 2');
+      assert.ok(unloaded.rawUrl.startsWith(`${base}/pages/lazy.html?`), 'unloaded tab uses lazy placeholder');
+      await inPage(driver, 'await browser.tabs.update(args[0], { active: true });', unloaded.id);
+      await until(async () => {
+        const cur = (await liveTabs()).find((t) => t.id === unloaded.id);
+        return cur && !cur.discarded && cur.rawUrl.startsWith('https://example.com/shared');
+      }, { what: 'lazy tab to redirect on visit' });
+    }
   });
 
   await step('open 150 tabs: asks first, restores lazily', async () => {
@@ -266,14 +330,14 @@ async function phaseA(files) {
     assert.match(await text('dialog.small h2'), /Open 150 tabs\?/);
     const t0 = Date.now();
     await click('dialog.small .btn.primary');
-    await until(async () => (await liveTabs()).length === before.length + 150, { timeout: 90000, what: '150 tabs' });
     const newTabs = async () => (await liveTabs()).filter((t) => !before.some((b) => b.id === t.id));
-    // The one tab that gets shown reports about:blank while it starts loading;
-    // judge a single consistent reading in which every tab has its address.
+    // Wait until all 150 tabs exist with their addresses and 149 are discarded.
     const added = await until(async () => {
       const tabs = await newTabs();
-      return tabs.length === 150 && tabs.every((t) => t.url.startsWith('https://example.com/big/')) ? tabs : null;
-    }, { what: 'tab addresses' });
+      return tabs.length === 150
+        && tabs.filter((t) => t.discarded).length === 149
+        && tabs.every((t) => t.url.startsWith('https://example.com/big/')) ? tabs : null;
+    }, { timeout: 90000, what: '150 tabs (149 unloaded)' });
     assert.equal(added.filter((t) => t.discarded).length, 149);
     assert.deepEqual(added.map((t) => t.url), big, 'order preserved');
     return `${Date.now() - t0} ms for 150 tabs`;
@@ -285,14 +349,17 @@ async function phaseA(files) {
       return s && s.tabCount >= 152 ? s : null;
     }, { timeout: 45000, what: 'autosave snapshot' });
     assert.ok(cur.urls.includes('https://example.com/big/149'));
-    assert.ok(!cur.urls.some((u) => u.startsWith('moz-extension:')), 'own pages are not recorded');
+    assert.ok(!cur.urls.some((u) => u.startsWith('moz-extension:') || u.startsWith('chrome-extension:')), 'own pages and placeholders are not recorded');
   });
 
   await step('closing a window keeps it under "closed windows"', async () => {
     const closedBefore = (await dbState()).filter((s) => s.kind === 'closed').length;
     await inPage(driver, `
-      const tabs = await browser.tabs.query({ url: 'https://example.com/g1' });
-      await browser.windows.remove(tabs[0].windowId);
+      const { unwrapLazyUrl } = await import(browser.runtime.getURL('lib/capture.js'));
+      const tabs = await browser.tabs.query({});
+      const match = tabs.find((t) => (unwrapLazyUrl(t.url || '')?.url ?? t.url ?? t.pendingUrl) === 'https://example.com/g1');
+      if (!match) throw new Error('gamma window not found');
+      await browser.windows.remove(match.windowId);
     `);
     const closed = await until(async () => {
       const list = (await dbState()).filter((s) => s.kind === 'closed');
@@ -312,11 +379,10 @@ async function phaseA(files) {
     const s = await byName('everything open');
     assert.equal(s.tabCount, 150);
     assert.deepEqual(s.urls, big);
-    // What remains are the extension's own pages (this one, plus the welcome
-    // tab it opened on install) — and the browser is still running.
+    // What remains are the extension's own pages — and the browser is still running.
     const left = await until(async () => {
       const tabs = await liveTabs();
-      return tabs.every((t) => t.url.startsWith(BASE)) ? tabs : null;
+      return tabs.every((t) => t.rawUrl.startsWith(base)) ? tabs : null;
     }, { what: 'saved tabs to close' });
     assert.ok(left.length >= 1);
     const closedNoise = (await dbState()).filter((x) => x.kind === 'closed' && x.tabCount === 150);
@@ -325,36 +391,45 @@ async function phaseA(files) {
 
   await step('tab groups and pinned tabs survive save + reopen', async () => {
     await inPage(driver, `
+      const isFx = args[0];
       const w = await browser.windows.create({ url: 'https://example.com/pinned' });
       const ids = [];
       for (const u of ['https://example.com/grp1', 'https://example.com/grp2', 'https://example.com/loose']) {
-        ids.push((await browser.tabs.create({ windowId: w.id, url: u, discarded: true, title: u })).id);
+        const props = isFx ? { windowId: w.id, url: u, discarded: true, title: u } : { windowId: w.id, url: u, active: false };
+        ids.push((await browser.tabs.create(props)).id);
       }
-      for (let i = 0; i < 100 && !(await browser.tabs.get(w.tabs[0].id)).url.includes('/pinned'); i++) await new Promise((r) => setTimeout(r, 100));
+      for (let i = 0; i < 100; i++) {
+        const t0 = await browser.tabs.get(w.tabs[0].id);
+        if ((t0.url || t0.pendingUrl || '').includes('/pinned')) break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
       await browser.tabs.update(w.tabs[0].id, { pinned: true });
       const gid = await browser.tabs.group({ tabIds: ids.slice(0, 2), createProperties: { windowId: w.id } });
       await browser.tabGroups.update(gid, { title: 'Research', color: 'green' });
       const res = await browser.runtime.sendMessage({ cmd: 'save', name: 'grouped', scope: 'window', windowId: w.id, closeAfter: true });
       if (!res.ok) throw new Error(res.error);
-    `);
+    `, isFirefox);
     const s = await until(() => byName('grouped'), { what: 'grouped session' });
     assert.deepEqual(s.urls, ['https://example.com/pinned', 'https://example.com/grp1', 'https://example.com/grp2', 'https://example.com/loose']);
     assert.deepEqual(s.pinned, ['https://example.com/pinned']);
     assert.deepEqual(s.groups, [{ k: 'g1', title: 'Research', color: 'green' }]);
 
     const res = await inPage(driver, `
+      const { unwrapLazyUrl } = await import(browser.runtime.getURL('lib/capture.js'));
       const r = await browser.runtime.sendMessage({ cmd: 'open', sessionId: args[0], mode: 'new-window' });
       if (!r.ok) throw new Error(r.error);
-      const tabs = await browser.tabs.query({ url: 'https://example.com/grp*' });
-      const group = await browser.tabGroups.get(tabs[0].groupId);
-      // The pinned tab is a normally loading tab: give it a moment to get its address.
-      let pinned = [];
-      for (let i = 0; i < 150 && !pinned.length; i++) {
-        pinned = await browser.tabs.query({ url: 'https://example.com/pinned' });
-        if (!pinned.length) await new Promise((r) => setTimeout(r, 100));
+      const urlOf = (t) => unwrapLazyUrl(t.url || t.pendingUrl || '')?.url ?? t.url ?? t.pendingUrl ?? '';
+      let all = [];
+      for (let i = 0; i < 150; i++) {
+        all = await browser.tabs.query({});
+        if (all.some((t) => urlOf(t) === 'https://example.com/pinned') && all.filter((t) => urlOf(t).startsWith('https://example.com/grp')).length === 2) break;
+        await new Promise((r) => setTimeout(r, 100));
       }
-      const loose = await browser.tabs.query({ url: 'https://example.com/loose' });
-      return { result: r.result, groupIds: tabs.map((t) => t.groupId), title: group.title, color: group.color, pinned: pinned[0].pinned, looseGroup: loose[0].groupId };
+      const grpTabs = all.filter((t) => urlOf(t).startsWith('https://example.com/grp'));
+      const group = await browser.tabGroups.get(grpTabs[0].groupId);
+      const pinned = all.find((t) => urlOf(t) === 'https://example.com/pinned');
+      const loose = all.find((t) => urlOf(t) === 'https://example.com/loose');
+      return { result: r.result, groupIds: grpTabs.map((t) => t.groupId), title: group.title, color: group.color, pinned: pinned.pinned, looseGroup: loose.groupId };
     `, s.id);
     assert.equal(res.result.opened, 4);
     assert.equal(res.groupIds.length, 2);
@@ -364,7 +439,7 @@ async function phaseA(files) {
     await closeExtraWindows();
   });
 
-  await step('addresses Firefox refuses to open come back as a placeholder, and re-save as the original', async () => {
+  await step('addresses the browser refuses to open come back as a placeholder, and re-save as the original', async () => {
     const res = await inPage(driver, `
       const s = await import(browser.runtime.getURL('lib/sessions.js'));
       const meta = await s.createSession({ name: 'privileged', windows: [{ tabs: [
@@ -378,16 +453,16 @@ async function phaseA(files) {
       let opened = [];
       for (let i = 0; i < 100; i++) {
         opened = (await browser.tabs.query({})).filter((t) => t.windowId !== me);
-        if (opened.length === 3 && opened.every((t) => t.url && t.url !== 'about:blank')) break;
+        if (opened.length === 3 && opened.every((t) => (t.url || t.pendingUrl) && (t.url || t.pendingUrl) !== 'about:blank')) break;
         await new Promise((r) => setTimeout(r, 100));
       }
       const again = await browser.runtime.sendMessage({ cmd: 'save', name: 'privileged again', scope: 'window', windowId: opened[0].windowId, closeAfter: true });
       if (!again.ok) throw new Error(again.error);
-      return { result: r.result, urls: opened.map((t) => t.url) };
+      return { result: r.result, urls: opened.map((t) => t.url || t.pendingUrl) };
     `);
     assert.equal(res.result.opened, 3);
     assert.equal(res.result.failed, 0);
-    assert.equal(res.urls.filter((u) => u.startsWith(`${BASE}/pages/blocked.html?`)).length, 2);
+    assert.equal(res.urls.filter((u) => u.startsWith(`${base}/pages/blocked.html?`)).length, 2);
     const again = await until(() => byName('privileged again'), { what: 're-saved session' });
     assert.deepEqual(again.urls, ['file:///C:/notes/todo.html', 'about:config', 'https://example.com/normal']);
   });
@@ -455,8 +530,13 @@ async function phaseA(files) {
   });
 
   await step('popup: lists sessions, saves, filters', async () => {
-    await inPage(driver, 'await browser.tabs.create({ url: "https://example.com/popup-test", discarded: true, title: "x" });');
-    await driver.get(`${BASE}/popup/popup.html`);
+    await inPage(driver, `
+      const props = args[0]
+        ? { url: 'https://example.com/popup-test', discarded: true, title: 'x' }
+        : { url: 'https://example.com/popup-test', active: false };
+      await browser.tabs.create(props);
+    `, isFirefox);
+    await driver.get(`${base}/popup/popup.html`);
     await until(async () => (await $$('#sessions .row')).length >= 6, { what: 'popup rows' });
     await (await $('#name')).sendKeys('from the popup', Key.ENTER);
     await until(async () => /Saved “from the popup” — 1 tab/.test(await text('#notice')), { what: 'popup save notice' });
@@ -464,13 +544,23 @@ async function phaseA(files) {
     await (await $('#filter')).sendKeys('big');
     await until(async () => (await $$('#sessions .row')).length === 1, { what: 'popup filter' });
     assert.match(await text('#sessions .row'), /big one[\s\S]*150 tabs/);
+    // Clicking a session shows its tab titles; clicking again hides them.
     await (await $('#sessions .row .row-main')).click();
+    await until(async () => (await $$('#sessions .tabs li')).length === 150, { what: 'popup tab titles' });
+    assert.equal(await text('#sessions .tabs li'), 'big one tab 1');
+    assert.equal(await (await $('#sessions .row .row-main')).getAttribute('aria-expanded'), 'true');
+    // Opening is its own button, and still asks before opening this many tabs.
+    await (await $('#sessions .row .row-open')).click();
     await until(() => exists('#sessions .row.confirm'), { what: 'popup confirm for a big session' });
     assert.match(await text('#sessions .row.confirm'), /Open 150 tabs\?/);
+    assert.equal((await $$('#sessions .tabs li')).length, 150, 'the tab list stays while confirming');
+    await driver.findElement(By.xpath("//*[@id='sessions']//button[.='Cancel']")).click();
+    await (await $('#sessions .row .row-main')).click();
+    await until(async () => !(await exists('#sessions .tabs')), { what: 'popup tab titles hidden' });
   });
 
   if (process.env.SOUTHPAW_E2E_LINKS) {
-    await step('live dead-link check inside Firefox matches expectations', async () => {
+    await step(`live dead-link check inside ${target} matches expectations`, async () => {
       const links = JSON.parse(readFileSync(process.env.SOUTHPAW_E2E_LINKS, 'utf8'));
       await manager('#all');
       await inPage(driver, `
@@ -495,15 +585,17 @@ async function phaseA(files) {
 }
 
 async function phaseB() {
-  // Leave three tabs open, make sure the autosave saw them, then exit Firefox.
+  // Leave three tabs open, make sure the autosave saw them, then exit the browser.
   await step('before the restart: autosave has the open tabs', async () => {
     await manager('#all');
     await closeExtraWindows();
     await inPage(driver, `
+      const isFx = args[0];
       for (const u of ['https://example.com/keep1', 'https://example.com/keep2', 'https://example.com/keep3']) {
-        await browser.tabs.create({ url: u, discarded: true, title: u, active: false });
+        const props = isFx ? { url: u, discarded: true, title: u, active: false } : { url: u, active: false };
+        await browser.tabs.create(props);
       }
-    `);
+    `, isFirefox);
     await until(async () => {
       const cur = (await dbState()).find((s) => s.kind === 'current');
       return cur && cur.urls.length === 3 && cur.urls.every((u) => u.includes('/keep'));
@@ -512,7 +604,7 @@ async function phaseB() {
   const savedBefore = (await saved()).map((s) => s.name).sort();
   await driver.quit();
 
-  driver = await launch({ addon: globalThis.addonPath, profileDir, downloadDir });
+  driver = await startBrowser(globalThis.addonPath);
   await manager('#all');
 
   await step('after a restart: the library is intact and the previous browser session is recoverable', async () => {
@@ -524,7 +616,7 @@ async function phaseB() {
     assert.ok(newest.tabCount >= 3);
 
     // The toolbar popup offers it.
-    await driver.get(`${BASE}/popup/popup.html`);
+    await driver.get(`${base}/popup/popup.html`);
     await until(async () => !(await $('#recover').getAttribute('hidden')), { what: 'recovery strip' });
     assert.match(await text('#recover'), /Previous browser session[\s\S]*3 tabs/);
     const before = (await liveTabs()).length;
@@ -540,7 +632,7 @@ async function phaseB() {
   await step('a background reload does not create duplicate records', async () => {
     const count = async () => (await dbState()).filter((s) => s.kind === 'previous').length;
     const n = await count();
-    // Simulate what Firefox does when it unloads and re-runs the event page.
+    // Simulate what the browser does when it unloads and re-runs the background script.
     await manager('#all');
     await until(async () => {
       const cur = (await dbState()).find((s) => s.kind === 'current');
@@ -567,12 +659,14 @@ async function phaseB() {
 // ---- main ---------------------------------------------------------------------------------
 
 try {
-  globalThis.addonPath = buildAddon();
+  globalThis.addonPath = isFirefox ? buildAddon() : buildChromiumAddon();
   const files = writeFixtures();
-  console.log(`Firefox end-to-end test (temp dir ${tmp})`);
-  driver = await launch({ addon: globalThis.addonPath, profileDir, downloadDir });
-  const version = (await driver.getCapabilities()).get('browserVersion');
-  console.log(`  Firefox ${version}`);
+  console.log(`${target} end-to-end test (temp dir ${tmp})`);
+  driver = await startBrowser(globalThis.addonPath);
+  const caps = await driver.getCapabilities();
+  const name = caps.get('browserName') || target;
+  const version = caps.get('browserVersion') || '';
+  console.log(`  ${name} ${version}`);
   await phaseA(files);
   await phaseB();
 } catch (e) {

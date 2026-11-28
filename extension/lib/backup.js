@@ -10,11 +10,13 @@
 //   - A library that suddenly shrank is written to a separate file instead of
 //     overwriting the good backup, and an empty library is never backed up.
 import * as db from './db.js';
+import { ext } from './ext.js';
 import { SOUTHPAW_FORMAT } from './importers/index.js';
 import { KIND, countTabs } from './model.js';
 import { getSettings } from './settings.js';
 
 const STATE_KEY = 'backupState';
+const OFFSCREEN_PAGE = 'pages/offscreen.html';
 
 /**
  * @typedef {object} BackupFile
@@ -39,7 +41,7 @@ const STATE_KEY = 'backupState';
 
 /** @returns {Promise<BackupState>} */
 export async function getBackupState() {
-  const stored = (await browser.storage.local.get(STATE_KEY))[STATE_KEY] ?? {};
+  const stored = (await ext.storage.local.get(STATE_KEY))[STATE_KEY] ?? {};
   return {
     lastAt: stored.lastAt ?? 0,
     lastChangedAt: stored.lastChangedAt ?? 0,
@@ -52,7 +54,7 @@ export async function getBackupState() {
 }
 
 async function setBackupState(state) {
-  await browser.storage.local.set({ [STATE_KEY]: state });
+  await ext.storage.local.set({ [STATE_KEY]: state });
 }
 
 export async function dismissBackupWarning() {
@@ -76,7 +78,7 @@ export async function buildBackup() {
     .sort((a, b) => a.createdAt - b.createdAt)
     .map((m) => ({ ...m, windows: data.get(m.id) ?? [] }));
   const saved = sessions.filter((s) => s.kind === KIND.SAVED && !s.deletedAt);
-  const manifest = browser.runtime.getManifest();
+  const manifest = ext.runtime.getManifest();
   return {
     format: SOUTHPAW_FORMAT,
     version: 1,
@@ -111,6 +113,90 @@ export async function serializeBackup(backup, compress) {
   return { blob: new Blob([blob], { type: 'application/gzip' }), ext: 'json.gz' };
 }
 
+/**
+ * Ask the Chromium offscreen document to create or revoke a blob URL (Service
+ * Workers lack URL.createObjectURL).
+ * @param {Record<string, any>} msg
+ */
+async function offscreenCall(msg) {
+  const offscreen = /** @type {any} */ (ext).offscreen;
+  const runtime = /** @type {any} */ (ext.runtime);
+  const docUrl = ext.runtime.getURL(OFFSCREEN_PAGE);
+  const existing = typeof runtime.getContexts === 'function'
+    ? await runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'], documentUrls: [docUrl] })
+    : [];
+  if (!existing.length) {
+    try {
+      await offscreen.createDocument({
+        url: docUrl,
+        reasons: ['BLOBS'],
+        justification: 'Create a temporary blob URL to write a backup file via chrome.downloads.',
+      });
+    } catch (e) {
+      // Another call created the document concurrently; proceed to look it up.
+      if (!/single offscreen document/i.test(String(e))) throw e;
+    }
+  }
+  const clients = /** @type {any} */ (globalThis).clients;
+  const all = await clients.matchAll({ type: 'window', includeUncontrolled: true });
+  const client = all.find((c) => c.url === docUrl);
+  if (!client) throw new Error('offscreen document unavailable');
+  return new Promise((resolve, reject) => {
+    const ch = new MessageChannel();
+    const timer = setTimeout(() => reject(new Error('offscreen document timed out')), 10000);
+    ch.port1.onmessage = (ev) => {
+      clearTimeout(timer);
+      if (ev.data?.ok) resolve(ev.data);
+      else reject(new Error(ev.data?.error || 'offscreen error'));
+    };
+    client.postMessage(msg, [ch.port2]);
+  });
+}
+
+/** Encode a Blob as a data: URL (fallback when neither createObjectURL nor offscreen exists). */
+async function blobToDataUrl(blob) {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return `data:${blob.type || 'application/octet-stream'};base64,${btoa(binary)}`;
+}
+
+/**
+ * Produce a downloadable URL for `blob` in both window/event-page contexts and
+ * Chromium MV3 Service Workers.
+ * @param {Blob} blob
+ * @returns {Promise<{url: string, cleanup: () => Promise<void>}>}
+ */
+async function createDownloadUrl(blob) {
+  if (typeof URL.createObjectURL === 'function') {
+    const url = URL.createObjectURL(blob);
+    return { url, cleanup: async () => { URL.revokeObjectURL(url); } };
+  }
+  const offscreen = /** @type {any} */ (ext).offscreen;
+  if (offscreen && /** @type {any} */ (globalThis).clients) {
+    try {
+      const { url } = await offscreenCall({ cmd: 'create', blob });
+      return {
+        url,
+        cleanup: async () => {
+          try {
+            const res = await offscreenCall({ cmd: 'revoke', url });
+            if (res.remaining === 0) await offscreen.closeDocument().catch(() => {});
+          } catch {
+            await offscreen.closeDocument().catch(() => {});
+          }
+        },
+      };
+    } catch {
+      // Fall back to a data URL if the offscreen document could not be opened.
+    }
+  }
+  return { url: await blobToDataUrl(blob), cleanup: async () => {} };
+}
+
 const pad = (n) => String(n).padStart(2, '0');
 const dayStamp = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 
@@ -118,7 +204,7 @@ const dayStamp = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.get
 async function waitForDownload(id, timeoutMs = 120000) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    const [item] = await browser.downloads.search({ id });
+    const [item] = await ext.downloads.search({ id });
     if (!item) throw new Error('download disappeared');
     if (item.state === 'complete') return item.fileSize ?? item.totalBytes ?? 0;
     if (item.state === 'interrupted') throw new Error(`download failed (${item.error ?? 'interrupted'})`);
@@ -149,7 +235,7 @@ export function runBackup(opts = {}) {
 async function doBackup({ force = false }) {
   const settings = await getSettings();
   const state = await getBackupState();
-  const { libraryChangedAt = 0 } = await browser.storage.local.get('libraryChangedAt');
+  const { libraryChangedAt = 0 } = await ext.storage.local.get('libraryChangedAt');
   const now = Date.now();
 
   if (!force) {
@@ -159,7 +245,8 @@ async function doBackup({ force = false }) {
     if (now < retryAt) return { ok: false, skipped: 'too-soon', retryAt };
   }
 
-  let url = null;
+  /** @type {(() => Promise<void>) | null} */
+  let cleanupUrl = null;
   try {
     const backup = await buildBackup();
     const { sessions, tabs } = backup.counts;
@@ -169,25 +256,26 @@ async function doBackup({ force = false }) {
     // malfunction, not like tidying up: keep the earlier file intact.
     const shrunk = state.lastSessions >= 10 && sessions < state.lastSessions * 0.5;
     const d = new Date(now);
-    const { blob, ext } = await serializeBackup(backup, settings.backupCompress);
+    const { blob, ext: fileExt } = await serializeBackup(backup, settings.backupCompress);
     const suffix = shrunk ? `-shrunk-${pad(d.getHours())}${pad(d.getMinutes())}` : '';
-    const filename = `${settings.backupFolder}/southpaw-backup-${dayStamp(d)}${suffix}.${ext}`;
+    const filename = `${settings.backupFolder}/southpaw-backup-${dayStamp(d)}${suffix}.${fileExt}`;
 
-    url = URL.createObjectURL(blob);
-    const id = await browser.downloads.download({ url, filename, conflictAction: 'overwrite', saveAs: false });
+    const dl = await createDownloadUrl(blob);
+    cleanupUrl = dl.cleanup;
+    const id = await ext.downloads.download({ url: dl.url, filename, conflictAction: 'overwrite', saveAs: false });
     const bytes = (await waitForDownload(id)) || blob.size;
 
     /** @type {BackupFile} */
     const file = { id, filename, at: now, sessions, tabs, bytes };
     // The same day's file was overwritten: drop the stale history entry.
     const replaced = state.files.filter((f) => f.filename === filename);
-    for (const f of replaced) await browser.downloads.erase({ id: f.id }).catch(() => {});
+    for (const f of replaced) await ext.downloads.erase({ id: f.id }).catch(() => {});
     let files = [file, ...state.files.filter((f) => f.filename !== filename)];
 
     // Rotation: keep the newest N files, delete the rest from disk.
     for (const old of files.slice(settings.backupKeepDays)) {
-      await browser.downloads.removeFile(old.id).catch(() => {});
-      await browser.downloads.erase({ id: old.id }).catch(() => {});
+      await ext.downloads.removeFile(old.id).catch(() => {});
+      await ext.downloads.erase({ id: old.id }).catch(() => {});
     }
     files = files.slice(0, settings.backupKeepDays);
 
@@ -206,6 +294,6 @@ async function doBackup({ force = false }) {
     await setBackupState({ ...state, lastError: `${new Date(now).toLocaleString()}: ${error}` });
     return { ok: false, error };
   } finally {
-    if (url) URL.revokeObjectURL(url);
+    if (cleanupUrl) await cleanupUrl().catch(() => {});
   }
 }

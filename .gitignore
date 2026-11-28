@@ -2,6 +2,8 @@ node_modules/
 dist/
 web-ext-artifacts/
 screenshots/
+# Left behind by `web-ext sign` (upload marker; not part of the extension).
+extension/.amo-upload-uuid
 # Personal data produced by migration tools / tests - never commit.
 migration/
 *.log

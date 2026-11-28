@@ -46,8 +46,25 @@ test('url predicates', () => {
   assert.equal(isOpenableUrl('file:///C:/x.html'), false);
   assert.equal(isOpenableUrl('javascript:alert(1)'), false);
   assert.equal(isOpenableUrl('data:text/html,hi'), false);
+  assert.equal(isOpenableUrl('moz-extension://abc/page.html'), true);
+  assert.equal(isOpenableUrl('chrome-extension://abc/page.html'), false);
+  assert.equal(isOpenableUrl('chrome-extension://abc/page.html', { chromium: true }), true);
+  assert.equal(isOpenableUrl('moz-extension://abc/page.html', { chromium: true }), false);
+  assert.equal(isOpenableUrl('chrome://settings', { chromium: true }), true);
+  assert.equal(isOpenableUrl('edge://settings', { chromium: true }), true);
+  assert.equal(isOpenableUrl('chrome://crash', { chromium: true }), false);
+  assert.equal(isOpenableUrl('about:config', { chromium: true }), false);
+  assert.equal(isOpenableUrl('file:///C:/x.html', { chromium: true }), false);
   assert.equal(isMeaningfulUrl('about:newtab'), false);
   assert.equal(isMeaningfulUrl('about:blank'), false);
+  assert.equal(isMeaningfulUrl('chrome://newtab/'), false);
+  assert.equal(isMeaningfulUrl('chrome://new-tab-page/'), false);
+  assert.equal(isMeaningfulUrl('edge://newtab/'), false);
+  assert.equal(isMeaningfulUrl('brave://newtab/'), false);
+  assert.equal(isMeaningfulUrl('vivaldi://newtab/'), false);
+  assert.equal(isMeaningfulUrl('opera://startpage/'), false);
+  assert.equal(isMeaningfulUrl('chrome-search://local-ntp/local-ntp.html'), false);
+  assert.equal(isMeaningfulUrl('chrome://settings'), true);
   assert.equal(isMeaningfulUrl('https://a.b/'), true);
 });
 

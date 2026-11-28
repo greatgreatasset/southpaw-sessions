@@ -1,6 +1,7 @@
 # Southpaw Sessions
 
-A Firefox session manager with a link library built in.
+A Firefox and Chromium (Chrome, Edge, Brave, Vivaldi, Opera) session manager
+with a link library built in.
 
 - **Save** every open tab as a named session — all windows, one window, or just
   the selected tabs — and optionally close them to free memory.
@@ -30,7 +31,12 @@ the extension).
 
 ## Install
 
-The extension is plain JavaScript; there is no build step.
+The extension is plain JavaScript; there is no transpiler or bundler. Firefox
+loads `extension/` directly, and Chromium builds from the same source via
+`npm run build:chromium` (which writes a Chromium MV3 manifest with a service
+worker and PNG icons into `dist/chromium/`).
+
+### Firefox
 
 **Try it (temporary, gone after a restart):**
 `about:debugging` → *This Firefox* → *Load Temporary Add-on…* → pick
@@ -47,6 +53,43 @@ separate Firefox with the extension loaded.
 and open it in Firefox (`about:addons` → ⚙ → *Install Add-on From File…*).
 Installed copies update themselves: Firefox checks `updates.json` in this
 repository about once a day.
+
+### Chromium (Chrome, Edge, Brave, Vivaldi, Opera)
+
+1. Either download `southpaw-sessions-<version>-chromium.zip` from
+   [Releases](https://github.com/greatgreatasset/southpaw-sessions/releases/latest)
+   and unzip it to a permanent folder, **or** build it locally from this repo
+   (requires only Node, no `npm install` needed):
+   ```
+   npm run build:chromium
+   ```
+   which outputs the unpacked extension in `dist/chromium/` and the zip in
+   `dist/southpaw-sessions-<version>-chromium.zip`.
+2. Open your browser's extensions page (`chrome://extensions`,
+   `edge://extensions`, `brave://extensions`, etc.) and enable **Developer
+   mode**.
+3. Click **Load unpacked** and select the unzipped folder (or `dist/chromium/`).
+
+Backups written by Southpaw are identical across browsers — a backup created in
+Firefox restores cleanly in Chromium and vice versa.
+
+### Syncing automatically between Firefox and Chromium
+
+If you use both Firefox and a Chromium browser on the same machine, Southpaw can
+keep your library in sync automatically through a single local file via Native
+Messaging — **no cloud, no background server, zero RAM when idle**.
+
+1. Run `install-sync.bat` once (or `npm run sync:install` on macOS/Linux). On
+   Windows this registers user-level `HKCU` Native Messaging host entries for
+   Firefox, Chrome, Edge, Brave, Chromium and Vivaldi (no admin needed).
+2. In each browser, open Southpaw **Settings → Sync across browsers** and turn
+   on **Sync library across browsers on this computer**.
+
+Saved sessions (including trash), removed-links history, deleted-link records,
+and dead-link verdicts sync two-way automatically whenever you make changes or
+open the popup/manager. Live autosave, checkpoints, closed windows, and settings
+stay separate per browser. Run `install-sync.bat --uninstall` to remove the
+registration.
 
 ### Releasing a new version
 
@@ -150,16 +193,18 @@ contacted. Closing the page pauses the scan; running it again resumes.
 - Other sites (opt-in in Settings): only 404/410 counts as dead, only 2xx as
   alive; everything else stays `?`.
 
-**Addresses Firefox will not open.** Extensions may not open `file:`,
+**Addresses the browser will not open.** Extensions may not open `file:`,
 `about:config` and similar addresses. Such tabs come back as a small page
 showing the address to copy; saving again keeps the original address.
 
 **Shortcuts.** `Alt+Shift+S` opens the popup, `Alt+Shift+Q` saves all windows
-immediately. Change them in `about:addons` → ⚙ → *Manage Extension Shortcuts*.
+immediately. Change them in `about:addons` → ⚙ → *Manage Extension Shortcuts*
+(Firefox) or `chrome://extensions/shortcuts` / `edge://extensions/shortcuts`
+(Chromium).
 
-**Not supported (yet).** Container tabs reopen in the default container; window
-positions and tab history are not saved; private windows are only included if
-you turn that on and allow the extension in private windows.
+**Not supported (yet).** Firefox container tabs reopen in the default container;
+window positions and tab history are not saved; private / incognito windows are
+only included if you turn that on and allow the extension in private windows.
 
 ---
 
@@ -167,12 +212,14 @@ you turn that on and allow the extension in private windows.
 
 ```
 npm install
-npm test          # unit tests (Node + fake-indexeddb)
-npm run check     # type-check the JavaScript (JSDoc types, tsc)
-npm run lint      # Mozilla's add-on linter
-npm run e2e       # drives the real extension in a headless Firefox
-npm start         # Firefox with the extension loaded
-npm run build     # zip into dist/
+npm test            # unit tests (Node + fake-indexeddb)
+npm run check       # type-check the JavaScript (JSDoc types, tsc)
+npm run lint        # Mozilla's add-on linter
+npm run e2e         # drives the real extension in a headless Firefox
+npm run e2e:chromium # drives the real extension in a headless Chrome
+npm run e2e:edge    # drives the real extension in a headless Edge
+npm start           # Firefox with the extension loaded
+npm run build       # builds Firefox zip and Chromium unpacked + zip into dist/
 ```
 
 `npm run e2e` uses a throwaway profile and download folder; it never touches

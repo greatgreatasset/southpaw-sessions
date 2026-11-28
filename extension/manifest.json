@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Southpaw Sessions",
   "short_name": "Southpaw",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Save all your tabs as a named session and reopen them later. Browse, search, prune and dead-link-check every link across all your sessions. Autosave, crash recovery and bounded file backups built in.",
   "browser_specific_settings": {
     "gecko": {
@@ -37,7 +37,8 @@
     "storage",
     "unlimitedStorage",
     "alarms",
-    "downloads"
+    "downloads",
+    "nativeMessaging"
   ],
   "host_permissions": [
     "https://www.youtube.com/*",

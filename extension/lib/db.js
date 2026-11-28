@@ -8,6 +8,7 @@
 //   tombstones  links the user deleted, so re-imports never resurrect them
 //   undo        log of destructive edits that can still be reverted
 import { KIND, countTabs, countWindows, fingerprint, normalizeWindows } from './model.js';
+import { emptySyncDoc, stableStringify } from './sync-merge.js';
 
 /** @typedef {import('./model.js').Session} Session */
 /** @typedef {import('./model.js').SessionMeta} SessionMeta */
@@ -35,7 +36,7 @@ import { KIND, countTabs, countWindows, fingerprint, normalizeWindows } from './
  */
 
 const DB_NAME = 'southpaw-sessions';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const CHANNEL = 'southpaw-sessions';
 
 /** @type {Promise<IDBDatabase> | null} */
@@ -57,6 +58,7 @@ export function openDb() {
       if (!db.objectStoreNames.contains('checks')) db.createObjectStore('checks', { keyPath: 'url' });
       if (!db.objectStoreNames.contains('tombstones')) db.createObjectStore('tombstones', { keyPath: 'key' });
       if (!db.objectStoreNames.contains('undo')) db.createObjectStore('undo', { keyPath: 'id', autoIncrement: true });
+      if (!db.objectStoreNames.contains('syncDeletes')) db.createObjectStore('syncDeletes', { keyPath: 'k' });
     };
     open.onsuccess = () => {
       const db = open.result;
@@ -153,12 +155,16 @@ export function onChange(listener) {
 
 /**
  * Record that the user's library (saved sessions, link verdicts, tombstones)
- * changed. The background script watches this stamp to decide when a file
- * backup is due — backups follow changes, never page loads.
+ * changed. The background script watches `libraryChangedAt` to schedule file
+ * backups and `syncDirtyAt` (local edits only) to push to local browser sync.
+ * @param {{fromSync?: boolean}} [opts]
  */
-export function markLibraryChanged() {
+export function markLibraryChanged({ fromSync = false } = {}) {
   try {
-    globalThis.browser?.storage?.local?.set({ libraryChangedAt: Date.now() })?.catch?.(() => {});
+    const api = /** @type {any} */ (globalThis.browser ?? globalThis.chrome);
+    const now = Date.now();
+    const patch = fromSync ? { libraryChangedAt: now } : { libraryChangedAt: now, syncDirtyAt: now };
+    api?.storage?.local?.set(patch)?.catch?.(() => {});
   } catch {
     // Not running inside the extension (unit tests).
   }
@@ -230,9 +236,10 @@ export async function getAllData() {
  */
 export async function putSessions(sessions, { touch = true } = {}) {
   if (!sessions.length) return [];
-  const tx = await begin(['meta', 'data'], 'readwrite');
+  const tx = await begin(['meta', 'data', 'syncDeletes'], 'readwrite');
   const metaStore = tx.objectStore('meta');
   const dataStore = tx.objectStore('data');
+  const syncDelStore = tx.objectStore('syncDeletes');
   const metas = [];
   let library = false;
   for (const s of sessions) {
@@ -241,7 +248,10 @@ export async function putSessions(sessions, { touch = true } = {}) {
     metaStore.put(meta);
     dataStore.put({ id: s.id, windows });
     metas.push(meta);
-    if (meta.kind === KIND.SAVED) library = true;
+    if (meta.kind === KIND.SAVED) {
+      library = true;
+      syncDelStore.delete(`s|${s.id}`);
+    }
   }
   await done(tx);
   emitChange(library ? 'sessions' : 'auto');
@@ -340,10 +350,23 @@ export async function patchMetas(ids, patch) {
  */
 export async function deleteSessions(ids, { auto = false } = {}) {
   if (!ids.length) return;
-  const tx = await begin(['meta', 'data'], 'readwrite');
+  const tx = await begin(auto ? ['meta', 'data'] : ['meta', 'data', 'syncDeletes'], 'readwrite');
+  const metaStore = tx.objectStore('meta');
+  const dataStore = tx.objectStore('data');
+  const syncDelStore = auto ? null : tx.objectStore('syncDeletes');
+  const now = Date.now();
   for (const id of ids) {
-    tx.objectStore('meta').delete(id);
-    tx.objectStore('data').delete(id);
+    if (syncDelStore) {
+      const r = metaStore.get(id);
+      r.onsuccess = () => {
+        if (!r.result || r.result.kind === KIND.SAVED) syncDelStore.put({ k: `s|${id}`, at: now });
+        metaStore.delete(id);
+        dataStore.delete(id);
+      };
+    } else {
+      metaStore.delete(id);
+      dataStore.delete(id);
+    }
   }
   await done(tx);
   emitChange(auto ? 'auto' : 'sessions');
@@ -431,8 +454,9 @@ export async function getTombstoneIndex() {
  */
 export async function addTombstones(list) {
   if (!list.length) return [];
-  const tx = await begin('tombstones', 'readwrite');
+  const tx = await begin(['tombstones', 'syncDeletes'], 'readwrite');
   const store = tx.objectStore('tombstones');
+  const syncDelStore = tx.objectStore('syncDeletes');
   const added = [];
   let updated = false;
   const seen = new Set();
@@ -458,6 +482,7 @@ export async function addTombstones(list) {
       if (t.title) rec.title = t.title;
       if (t.original) rec.original = t.original;
       store.put(rec);
+      syncDelStore.delete(`t|${key}`);
       added.push(key);
     };
   }
@@ -478,6 +503,7 @@ export async function stripTombstoneDetails(keys) {
   if (!keys.length) return;
   const tx = await begin('tombstones', 'readwrite');
   const store = tx.objectStore('tombstones');
+  const now = Date.now();
   for (const k of keys) {
     const r = store.get(k);
     r.onsuccess = () => {
@@ -485,6 +511,7 @@ export async function stripTombstoneDetails(keys) {
       if (!rec || (!rec.title && !rec.original)) return;
       delete rec.title;
       delete rec.original;
+      rec.strippedAt = now;
       store.put(rec);
     };
   }
@@ -496,16 +523,22 @@ export async function stripTombstoneDetails(keys) {
 /** @param {string[]} keys */
 export async function removeTombstones(keys) {
   if (!keys.length) return;
-  const tx = await begin('tombstones', 'readwrite');
-  for (const k of keys) tx.objectStore('tombstones').delete(k);
+  const tx = await begin(['tombstones', 'syncDeletes'], 'readwrite');
+  const syncDelStore = tx.objectStore('syncDeletes');
+  const now = Date.now();
+  for (const k of keys) {
+    tx.objectStore('tombstones').delete(k);
+    syncDelStore.put({ k: `t|${k}`, at: now });
+  }
   await done(tx);
   emitChange('tombstones');
   markLibraryChanged();
 }
 
 export async function clearTombstones() {
-  const tx = await begin('tombstones', 'readwrite');
+  const tx = await begin(['tombstones', 'syncDeletes'], 'readwrite');
   tx.objectStore('tombstones').clear();
+  tx.objectStore('syncDeletes').put({ k: 't*', at: Date.now() });
   await done(tx);
   emitChange('tombstones');
   markLibraryChanged();
@@ -557,8 +590,12 @@ export async function addUndoEntries(entries) {
     fresh.push(rest);
   }
   if (!fresh.length) return 0;
-  const tx = await begin('undo', 'readwrite');
-  for (const e of fresh) tx.objectStore('undo').add(e);
+  const tx = await begin(['undo', 'syncDeletes'], 'readwrite');
+  const syncDelStore = tx.objectStore('syncDeletes');
+  for (const e of fresh) {
+    tx.objectStore('undo').add(e);
+    syncDelStore.delete(`u|${undoUid(e)}`);
+  }
   await done(tx);
   emitChange('undo');
   markLibraryChanged();
@@ -581,11 +618,179 @@ export async function listUndo() {
 /** @param {number[]} ids */
 export async function deleteUndo(ids) {
   if (!ids.length) return;
-  const tx = await begin('undo', 'readwrite');
-  for (const id of ids) tx.objectStore('undo').delete(id);
+  const tx = await begin(['undo', 'syncDeletes'], 'readwrite');
+  const store = tx.objectStore('undo');
+  const syncDelStore = tx.objectStore('syncDeletes');
+  const now = Date.now();
+  for (const id of ids) {
+    const r = store.get(id);
+    r.onsuccess = () => {
+      if (r.result) syncDelStore.put({ k: `u|${undoUid(r.result)}`, at: now });
+      store.delete(id);
+    };
+  }
   await done(tx);
   emitChange('undo');
   markLibraryChanged();
+}
+
+// ---- cross-browser sync snapshots -------------------------------------------
+
+/**
+ * Export the syncable portion of the local database (saved sessions including
+ * trash, dead-link verdicts, tombstones, removal log, and deletion markers).
+ * Automatic browser-run snapshots are excluded by design.
+ * @returns {Promise<import('./sync-merge.js').SyncDoc>}
+ */
+export async function exportSyncSnapshot() {
+  const tx = await begin(['meta', 'data', 'checks', 'tombstones', 'undo', 'syncDeletes'], 'readonly');
+  const [metas, dataRows, checks, tombstones, undoRows, dels] = await Promise.all([
+    req(tx.objectStore('meta').getAll()),
+    req(tx.objectStore('data').getAll()),
+    req(tx.objectStore('checks').getAll()),
+    req(tx.objectStore('tombstones').getAll()),
+    req(tx.objectStore('undo').getAll()),
+    req(tx.objectStore('syncDeletes').getAll()),
+  ]);
+  const dataById = new Map(dataRows.map((r) => [r.id, r.windows ?? []]));
+  const doc = emptySyncDoc();
+
+  for (const m of metas) {
+    if (m.kind !== KIND.SAVED) continue;
+    doc.sessions[m.id] = { ...m, windows: dataById.get(m.id) ?? [] };
+  }
+  for (const c of checks) doc.checks[c.url] = c;
+  for (const t of tombstones) doc.tombstones[t.key] = t;
+  for (const e of undoRows) {
+    const { id: _localId, ...rest } = e;
+    const uid = undoUid(e);
+    doc.undo[uid] = { ...rest, uid };
+  }
+  for (const d of dels) {
+    if (!d?.k || !(d.at > 0)) continue;
+    if (d.k === 't*') doc.tombstonesClearedAt = Math.max(doc.tombstonesClearedAt, d.at);
+    else if (d.k.startsWith('s|')) doc.purgedSessions[d.k.slice(2)] = d.at;
+    else if (d.k.startsWith('t|')) doc.removedTombstones[d.k.slice(2)] = d.at;
+    else if (d.k.startsWith('u|')) doc.erasedUndo[d.k.slice(2)] = d.at;
+  }
+  return doc;
+}
+
+/**
+ * Apply a merged SyncDoc to local IndexedDB atomically without disturbing
+ * automatic browser-run snapshots (current/checkpoint/previous/closed).
+ * @param {import('./sync-merge.js').SyncDoc} merged
+ */
+export async function applySyncSnapshot(merged) {
+  const tx = await begin(['meta', 'data', 'checks', 'tombstones', 'undo', 'syncDeletes'], 'readwrite');
+  const metaStore = tx.objectStore('meta');
+  const dataStore = tx.objectStore('data');
+  const checksStore = tx.objectStore('checks');
+  const tombStore = tx.objectStore('tombstones');
+  const undoStore = tx.objectStore('undo');
+  const delStore = tx.objectStore('syncDeletes');
+
+  const [metas, dataRows, curChecks, curTombs, curUndo, curDels] = await Promise.all([
+    req(metaStore.getAll()),
+    req(dataStore.getAll()),
+    req(checksStore.getAll()),
+    req(tombStore.getAll()),
+    req(undoStore.getAll()),
+    req(delStore.getAll()),
+  ]);
+
+  let sessionsChanged = false;
+  let checksChanged = false;
+  let tombstonesChanged = false;
+  let undoChanged = false;
+
+  // 1. Saved sessions
+  const curData = new Map(dataRows.map((r) => [r.id, r.windows ?? []]));
+  const curSaved = new Map(metas.filter((m) => m.kind === KIND.SAVED).map((m) => [m.id, m]));
+  for (const [id, s] of Object.entries(merged.sessions)) {
+    const windows = normalizeWindows(s.windows);
+    const meta = toMeta({ ...s, kind: KIND.SAVED, windows, updatedAt: s.updatedAt });
+    const prevMeta = curSaved.get(id);
+    if (!prevMeta || stableStringify(prevMeta) !== stableStringify(meta) || stableStringify(curData.get(id)) !== stableStringify(windows)) {
+      metaStore.put(meta);
+      dataStore.put({ id, windows });
+      sessionsChanged = true;
+    }
+  }
+  for (const id of curSaved.keys()) {
+    if (!(id in merged.sessions)) {
+      metaStore.delete(id);
+      dataStore.delete(id);
+      sessionsChanged = true;
+    }
+  }
+
+  // 2. Dead-link checks
+  const curCheckMap = new Map(curChecks.map((c) => [c.url, c]));
+  for (const [url, c] of Object.entries(merged.checks)) {
+    const prev = curCheckMap.get(url);
+    if (!prev || stableStringify(prev) !== stableStringify(c)) {
+      checksStore.put(c);
+      checksChanged = true;
+    }
+  }
+
+  // 3. Tombstones
+  const curTombMap = new Map(curTombs.map((t) => [t.key, t]));
+  for (const [key, t] of Object.entries(merged.tombstones)) {
+    const prev = curTombMap.get(key);
+    if (!prev || stableStringify(prev) !== stableStringify(t)) {
+      tombStore.put(t);
+      tombstonesChanged = true;
+    }
+  }
+  for (const key of curTombMap.keys()) {
+    if (!(key in merged.tombstones)) {
+      tombStore.delete(key);
+      tombstonesChanged = true;
+    }
+  }
+
+  // 4. Undo (removed-links archive)
+  const curUndoByUid = new Map(curUndo.map((e) => [undoUid(e), e]));
+  for (const [uid, entry] of Object.entries(merged.undo)) {
+    const prev = curUndoByUid.get(uid);
+    if (!prev) {
+      const { id: _localId, ...rest } = entry;
+      undoStore.add({ ...rest, uid });
+      undoChanged = true;
+    }
+  }
+  for (const [uid, prev] of curUndoByUid) {
+    if (!(uid in merged.undo)) {
+      undoStore.delete(prev.id);
+      undoChanged = true;
+    }
+  }
+
+  // 5. Sync deletion markers
+  const nextDels = new Map();
+  if (merged.tombstonesClearedAt > 0) nextDels.set('t*', merged.tombstonesClearedAt);
+  for (const [id, at] of Object.entries(merged.purgedSessions)) nextDels.set(`s|${id}`, at);
+  for (const [k, at] of Object.entries(merged.removedTombstones)) nextDels.set(`t|${k}`, at);
+  for (const [uid, at] of Object.entries(merged.erasedUndo)) nextDels.set(`u|${uid}`, at);
+  const curDelMap = new Map(curDels.map((d) => [d.k, d.at]));
+  for (const [k, at] of nextDels) {
+    if (curDelMap.get(k) !== at) delStore.put({ k, at });
+  }
+  for (const k of curDelMap.keys()) {
+    if (!nextDels.has(k)) delStore.delete(k);
+  }
+
+  await done(tx);
+
+  const changed = sessionsChanged || checksChanged || tombstonesChanged || undoChanged;
+  if (sessionsChanged) emitChange('sessions');
+  if (checksChanged) emitChange('checks');
+  if (tombstonesChanged) emitChange('tombstones');
+  if (undoChanged) emitChange('undo');
+  if (changed) markLibraryChanged({ fromSync: true });
+  return { changed, sessionsChanged, checksChanged, tombstonesChanged, undoChanged };
 }
 
 // ---- maintenance ----------------------------------------------------------------

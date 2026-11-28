@@ -1,5 +1,6 @@
 body {
   width: 400px;
+  max-height: 600px;
   background: var(--surface);
   display: flex;
   flex-direction: column;
@@ -63,7 +64,7 @@ body {
 .recover .t { font-weight: 600; }
 .recover .s { color: var(--text-2); font-size: 12px; }
 
-.list { display: flex; flex-direction: column; min-height: 0; }
+.list { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 .filter { padding: 10px 12px 6px; }
 .filter .input { width: 100%; height: 30px; }
 
@@ -80,21 +81,38 @@ body {
   flex: 1;
   min-width: 0;
   display: flex;
-  flex-direction: column;
-  gap: 1px;
-  padding: 7px 8px;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 8px 7px 6px;
   border: none;
   background: none;
   text-align: left;
   cursor: pointer;
   border-radius: 7px;
 }
+.row-main > .icon { color: var(--text-3); }
+.row-main .txt { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
 .row .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; }
 .row .sub { color: var(--text-3); font-size: 11.5px; }
-.row-actions { display: flex; padding-right: 4px; opacity: 0; }
+.row-actions { display: flex; opacity: 0; }
 .row:hover .row-actions, .row:focus-within .row-actions { opacity: 1; }
+.row-open { margin-right: 4px; }
 .row.confirm { background: var(--accent-soft); padding: 6px 8px; gap: 8px; }
 .row.confirm .q { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Tab titles of an expanded session, hung off a rule under its chevron. */
+.tabs {
+  margin: 1px 6px 7px 12px;
+  padding: 1px 0 1px 9px;
+  border-left: 2px solid var(--border);
+  color: var(--text-2);
+  font-size: 12px;
+}
+.tabs ul { list-style: none; margin: 0; padding: 0; }
+.tabs li { padding: 2px 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tabs .win { padding: 6px 4px 2px; color: var(--text-3); font-size: 11px; font-weight: 600; }
+.tabs .win:first-child { padding-top: 2px; }
+.tabs .none { padding: 2px 4px; color: var(--text-3); }
 
 .empty { padding: 18px 16px 22px; color: var(--text-2); text-align: center; }
 .empty .btn { margin-top: 10px; }

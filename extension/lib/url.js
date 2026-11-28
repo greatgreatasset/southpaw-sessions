@@ -84,18 +84,28 @@ export function isHttpUrl(url) {
 export function isMeaningfulUrl(url) {
   const u = String(url ?? '').trim().toLowerCase();
   if (!u) return false;
-  return !/^about:(blank|newtab|home|privatebrowsing|sessionrestore|welcome)\b/.test(u);
+  if (/^about:(blank|newtab|home|privatebrowsing|sessionrestore|welcome)\b/.test(u)) return false;
+  if (/^(chrome|edge|brave|vivaldi|opera):\/\/(newtab|new-tab-page|new-tab-page-third-party|startpage)\b/.test(u)) return false;
+  if (/^chrome-search:\/\/local-ntp\b/.test(u)) return false;
+  return true;
 }
 
+const CHROMIUM_UNSAFE_WEBUI = /^(chrome|edge|brave|vivaldi|opera):\/\/(crash|kill|hang|shorthang|gpucrash|gpuhang|quit|restart|inducebrowsercrashforrealz|memory-exhaust)\b/i;
+
 /**
- * Firefox refuses to let extensions open privileged addresses (tabs.create
- * throws). Those are restored through a placeholder page instead.
+ * Browsers refuse to let extensions open some privileged addresses (or turn
+ * them into error pages). Those are restored through a placeholder page instead.
  * @param {string} url
+ * @param {{chromium?: boolean}} [opts]
  */
-export function isOpenableUrl(url) {
+export function isOpenableUrl(url, { chromium = false } = {}) {
   const u = String(url ?? '').trim();
-  if (/^(https?|ftp|wss?|view-source|moz-extension|blob):/i.test(u)) {
+  const extScheme = chromium ? 'chrome-extension' : 'moz-extension';
+  if (/^(https?|ftp|wss?|view-source|blob):/i.test(u) || u.toLowerCase().startsWith(`${extScheme}:`)) {
     return !/^view-source:(?!https?:)/i.test(u);
+  }
+  if (chromium && /^(chrome|edge|brave|vivaldi|opera):\/\//i.test(u)) {
+    return !CHROMIUM_UNSAFE_WEBUI.test(u);
   }
   return /^about:(blank|reader)\b/i.test(u);
 }

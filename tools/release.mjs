@@ -13,6 +13,7 @@ import { execFileSync } from 'node:child_process';
 import { copyFileSync, existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { buildChromium } from './build-chromium.mjs';
 
 export const REPO = 'greatgreatasset/southpaw-sessions';
 export const SLUG = 'southpaw-sessions';
@@ -73,20 +74,22 @@ function main() {
   }
   const xpi = join(dist, plan.xpiName);
   if (plan.source !== plan.xpiName) copyFileSync(join(dist, plan.source), xpi);
+  const chromium = buildChromium({ srcDir: join(root, 'extension'), outDir: join(dist, 'chromium'), zipDir: dist });
 
   if (plan.alreadyListed) console.log(`updates.json already lists ${plan.version}.`);
   writeFileSync(updatesPath, `${JSON.stringify(plan.updates, null, 1)}\n`);
   if (dryRun) {
     console.log(`[dry run] ${plan.xpiName} -> ${plan.link}`);
+    console.log(`[dry run] Chromium zip -> ${chromium.zip}`);
     return;
   }
 
   if (run('gh', ['release', 'view', plan.tag, '-R', REPO], { check: false })) {
     console.log(`Release ${plan.tag} already exists; not uploading again.`);
   } else {
-    run('gh', ['release', 'create', plan.tag, xpi, '-R', REPO, '--title', `Southpaw Sessions ${plan.version}`,
-      '--notes', 'Signed Firefox add-on. Open the .xpi in Firefox to install; installed copies update automatically.']);
-    console.log(`Created release ${plan.tag} with ${plan.xpiName}`);
+    run('gh', ['release', 'create', plan.tag, xpi, chromium.zip, '-R', REPO, '--title', `Southpaw Sessions ${plan.version}`,
+      '--notes', 'Signed Firefox add-on (.xpi, auto-updates) and Chromium extension archive (-chromium.zip, unpack and load via chrome://extensions -> Load unpacked).']);
+    console.log(`Created release ${plan.tag} with ${plan.xpiName} and Chromium archive`);
   }
 
   run('git', ['add', '--', 'updates.json']);

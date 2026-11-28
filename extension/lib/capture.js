@@ -1,26 +1,35 @@
 // Capture the live browser (all windows, one window, or chosen tabs) into the
 // session shape.
+import { ext } from './ext.js';
 import { newTid } from './model.js';
 import { isMeaningfulUrl } from './url.js';
 
 /** @typedef {import('./model.js').Win} Win */
 
 const BLOCKED_PAGE = 'pages/blocked.html';
+const LAZY_PAGE = 'pages/lazy.html';
 
-/** URL of the placeholder page shown for addresses Firefox won't let us open. */
+/** URL of the placeholder page shown for addresses the browser won't let us open. */
 export function blockedPageUrl(url, title) {
   const q = new URLSearchParams({ u: url, t: title ?? '' });
-  return `${browser.runtime.getURL(BLOCKED_PAGE)}?${q}`;
+  return `${ext.runtime.getURL(BLOCKED_PAGE)}?${q}`;
+}
+
+/** URL of the lazy-restore placeholder used on Chromium to keep tabs unloaded. */
+export function lazyPageUrl(url, title) {
+  const q = new URLSearchParams({ u: url, t: title ?? '' });
+  return `${ext.runtime.getURL(LAZY_PAGE)}?${q}`;
 }
 
 /**
- * If `url` is one of our placeholder pages, return the address it stands for,
- * so re-saving a restored session keeps the original links.
+ * Unwrap one of our `?u=<url>&t=<title>` placeholder pages back to the original
+ * link, so re-saving a restored session keeps the original URL and title.
  * @param {string} url
+ * @param {string} page
  * @returns {{url: string, title: string} | null}
  */
-export function unwrapBlockedUrl(url) {
-  const base = browser.runtime.getURL(BLOCKED_PAGE);
+function unwrapPlaceholderUrl(url, page) {
+  const base = ext.runtime.getURL(page);
   if (!url || !url.startsWith(base)) return null;
   try {
     const q = new URL(url).searchParams;
@@ -31,9 +40,31 @@ export function unwrapBlockedUrl(url) {
   }
 }
 
-/** Our own UI pages are never part of a session. */
+/**
+ * If `url` is a blocked-address placeholder page, return the address it stands for.
+ * @param {string} url
+ * @returns {{url: string, title: string} | null}
+ */
+export function unwrapBlockedUrl(url) {
+  return unwrapPlaceholderUrl(url, BLOCKED_PAGE);
+}
+
+/**
+ * If `url` is a Chromium lazy-restore placeholder page, return the address it stands for.
+ * @param {string} url
+ * @returns {{url: string, title: string} | null}
+ */
+export function unwrapLazyUrl(url) {
+  return unwrapPlaceholderUrl(url, LAZY_PAGE);
+}
+
+/** Our own UI pages are never part of a session (placeholder tabs are unwrapped instead). */
 function isOwnPage(url) {
-  return url.startsWith(browser.runtime.getURL('')) && !url.startsWith(browser.runtime.getURL(BLOCKED_PAGE));
+  return (
+    url.startsWith(ext.runtime.getURL('')) &&
+    !url.startsWith(ext.runtime.getURL(BLOCKED_PAGE)) &&
+    !url.startsWith(ext.runtime.getURL(LAZY_PAGE))
+  );
 }
 
 /**
@@ -50,10 +81,11 @@ export function isSavableTab(tab) {
  * @returns {{url: string, title: string, pinned?: boolean} | null}
  */
 function toSavedTab(tab) {
-  let url = tab.url || '';
+  // Chromium reports newly created, uncommitted tabs in `pendingUrl` before `url` populates.
+  let url = tab.url || /** @type {any} */ (tab).pendingUrl || '';
   let title = tab.title || '';
   if (!url || isOwnPage(url)) return null;
-  const wrapped = unwrapBlockedUrl(url);
+  const wrapped = unwrapBlockedUrl(url) ?? unwrapLazyUrl(url);
   if (wrapped) ({ url, title } = wrapped);
   // Blank and new-tab pages carry nothing worth bringing back.
   if (!isMeaningfulUrl(url)) return null;
@@ -86,11 +118,11 @@ export async function captureWindows({ scope = 'all', windowId, tabIds, includeP
   let wins;
   if (scope === 'window') {
     const w = windowId != null
-      ? await browser.windows.get(windowId, { populate: true })
-      : await browser.windows.getCurrent({ populate: true });
+      ? await ext.windows.get(windowId, { populate: true })
+      : await ext.windows.getCurrent({ populate: true });
     wins = [w];
   } else {
-    wins = await browser.windows.getAll({ populate: true, windowTypes: ['normal'] });
+    wins = await ext.windows.getAll({ populate: true, windowTypes: ['normal'] });
   }
   const only = scope === 'tabs' ? new Set(tabIds ?? []) : null;
 
@@ -108,8 +140,9 @@ export async function captureWindows({ scope = 'all', windowId, tabIds, includeP
     for (const lt of liveTabs) {
       if (only && !only.has(lt.id)) continue;
       // A tab that just started loading (for instance an unloaded tab the user
-      // clicked) reports about:blank until the page commits.
-      if (lt.status === 'loading' && (!lt.url || lt.url === 'about:blank')) pending++;
+      // clicked) reports about:blank / empty URL until the page commits.
+      const liveUrl = lt.url || /** @type {any} */ (lt).pendingUrl || '';
+      if (lt.status === 'loading' && (!liveUrl || liveUrl === 'about:blank')) pending++;
       const saved = toSavedTab(lt);
       if (!saved) continue;
       /** @type {import('./model.js').Tab} */
@@ -151,9 +184,9 @@ export async function captureSettled(opts, timeoutMs = 3000) {
   }
 }
 
-/** Look up title/colour of live tab groups (Firefox 139+; absent elsewhere). */
+/** Look up title/colour of live tab groups (Firefox 139+, Chromium 89+). */
 async function describeGroups(groupKeys) {
-  const api = /** @type {any} */ (browser).tabGroups;
+  const api = /** @type {any} */ (ext).tabGroups;
   const out = [];
   for (const [gid, k] of groupKeys) {
     /** @type {import('./model.js').TabGroup} */

@@ -3,34 +3,42 @@
 Guidance for working in this repo.
 
 ## What this is
-**Southpaw Sessions** — a Firefox (MV3) session manager with a built-in link
-library. Save/reopen sessions, autosave + crash recovery, bounded file backups,
-import from older session managers, and one table of every saved link with
-pruning and dead-link checking. It supersedes the MySessions add-on and the
-retired `../firefox-session-analyzer` repo.
+**Southpaw Sessions** — a Firefox and Chromium (MV3) session manager with a
+built-in link library. Save/reopen sessions, autosave + crash recovery, bounded
+file backups, import from older session managers, and one table of every saved
+link with pruning and dead-link checking. It supersedes the MySessions add-on
+and the retired `../firefox-session-analyzer` repo.
 
 Single user, local only: no server, no accounts, no telemetry.
 
 ## Shape
-- **No build step, no framework, no runtime dependencies.** `extension/` is
-  loaded by Firefox as-is: vanilla ES modules, JSDoc types.
+- **No transpiler, no framework, no runtime dependencies.** `extension/` is
+  loaded by Firefox as-is: vanilla ES modules, JSDoc types. For Chromium
+  browsers (Chrome, Edge, Brave, Vivaldi, Opera), `tools/build-chromium.mjs`
+  copies `extension/` into `dist/chromium/` (and packages
+  `dist/southpaw-sessions-<version>-chromium.zip`) with a transformed Chromium
+  MV3 `manifest.json` (`service_worker`, PNG icons, `offscreen` permission,
+  no `browser_specific_settings`).
 - Dev tooling only (`package.json`): `tsc` for type-checking the JS, `web-ext`
   for lint/run/build, `fake-indexeddb` + `node --test` for unit tests,
-  `selenium-webdriver` for the Firefox end-to-end test.
+  `selenium-webdriver` for the Firefox and Chromium end-to-end tests.
 
 ## Commands
 ```
-npm test        # unit tests                       (tests/*.test.mjs)
-npm run check   # tsc --noEmit over extension/**/*.js
-npm run lint    # web-ext lint
-npm run e2e     # real headless Firefox, throwaway profile (tests/e2e/run.mjs)
-npm start       # web-ext run
-npm run build   # dist/*.zip
+npm test             # unit tests                       (tests/*.test.mjs)
+npm run check        # tsc --noEmit over extension/**/*.js
+npm run lint         # web-ext lint
+npm run e2e          # real headless Firefox, throwaway profile (tests/e2e/run.mjs)
+npm run e2e:chromium # real headless Chrome, throwaway profile
+npm run e2e:edge     # real headless Edge, throwaway profile
+npm start            # web-ext run (Firefox)
+npm run build        # Firefox dist/*.zip + Chromium dist/chromium/ & *-chromium.zip
+npm run build:chromium # Chromium only (zero npm deps; Node built-ins only)
 ```
 Run `npm test`, `npm run check` and `npm run lint` before calling a change
-done; run `npm run e2e` for anything touching browser APIs or the UI. Lint runs
-with `--self-hosted` (the manifest has an `update_url`, which the store-listed
-ruleset rejects) and should report nothing.
+done; run `npm run e2e` and `npm run e2e:chromium` for anything touching browser
+APIs or the UI. Lint runs with `--self-hosted` (the manifest has an `update_url`,
+which the store-listed ruleset rejects) and should report nothing.
 
 ## Releasing
 Self-hosted, unlisted add-on — same scheme as `kpop-content-member-skipper`:
@@ -64,17 +72,28 @@ extension/
     url.js, titles.js    canonicalize/classify; richest-title rule
     linkcheck/           checker.js, youtube.js, imgur.js, fetchx.js
     export.js            HTML/JSON link exports
-    capture.js           live tabs -> session        (browser.*)
-    restore.js           session -> live tabs        (browser.*)
+    capture.js           live tabs -> session        (ext.*)
+    restore.js           session -> live tabs        (ext.*)
     autosave.js          current/checkpoint/previous/closed snapshots
-    backup.js            file backups via downloads API
+    backup.js            file backups via downloads API (+ offscreen on Chromium)
+    sync.js              local cross-browser Native Messaging sync client
+    sync-merge.js        pure 2-way merge engine (shared by extension & host)
+    ext.js               cross-browser `ext` handle (`browser ?? chrome`) + `isFirefox`
     settings.js, rpc.js
   popup/                 toolbar popup
   pages/                 manager.{html,css,js} + import-dialog, settings-dialog,
-                         trash-view; blocked.* (placeholder for unopenable URLs)
+                         trash-view; blocked.* (unopenable URLs); lazy.* (Chromium
+                         lazy-restore placeholder); offscreen.* (Chromium SW blobs)
   ui/                    dom.js (h, add/fill, dialogs, menus), link-table.js,
                          base.css
-tools/export-analyzer-state.mjs   one-time analyzer DB -> JSON (read-only)
+native/
+  host.mjs               Native Messaging stdio sync host (chunked, atomic lock)
+  install.mjs            registers/unregisters HKCU (Win) & Unix host manifests
+tools/
+  build-chromium.mjs     generates dist/chromium/ (with pinned key/ID) + zip
+  build-icons.mjs        rasterizes icon.svg -> icon-{16,32,48,128}.png
+  release.mjs            publishes GitHub release (.xpi + Chromium zip) + updates.json
+  export-analyzer-state.mjs   one-time analyzer DB -> JSON (read-only)
 tests/                   pure.test.mjs, db.test.mjs, e2e/
 migration/               personal data from tools — gitignored
 ```
@@ -161,11 +180,23 @@ port against 28 recorded verdicts (2026-11).
 - CSS: component classes set `display`, so `base.css` has
   `[hidden] { display: none !important }`.
 - `permissions.request()` must be the first `await` in a click handler.
-- Firefox tab facts: a tab cannot be created both `discarded` and `pinned`;
-  `discarded` is refused for `about:` URLs; `file:`, `about:config`, `data:`,
-  `javascript:` cannot be opened at all (→ `pages/blocked.html`, unwrapped
-  again on save); an unloaded tab that is clicked reports `about:blank` until
-  the page commits.
+- Browser tab facts:
+  - Firefox: a tab cannot be created both `discarded` and `pinned`; `discarded`
+    is refused for `about:` URLs; `file:`, `about:config`, `data:`, `javascript:`
+    cannot be opened (→ `pages/blocked.html`, unwrapped again on save); an
+    unloaded tab that is clicked reports `about:blank` until the page commits.
+  - Chromium: `tabs.create` rejects `discarded`, `title`, and `openInReaderMode`,
+    and discarding a tab before navigation commits wipes its URL and changes its
+    tab ID. Lazy restore therefore opens `pages/lazy.html?u=…&t=…`, groups tabs,
+    then discards them once `status === 'complete'` (zero RAM, exact saved title,
+    group preserved; redirects on visibility; unwrapped back to the real URL on
+    save/autosave). `tabs.onUpdated.addListener` does not accept a filter arg.
+    Service Workers lack `URL.createObjectURL`, so `backup.js` uses
+    `pages/offscreen.html` (`reasons: ['BLOBS']`) via `MessageChannel`.
+    `runtime.onMessage` uses `sendResponse` + `return true` for universal async
+    support. Never detect Firefox via `typeof browser`: Chrome 145+ exposes
+    `globalThis.browser`; use `isFirefox` (`moz-extension:` URL check) from
+    `lib/ext.js`.
 - A popup dies when it loses focus — window/tab work goes through
   `lib/rpc.js` to the background.
 - `BroadcastChannel` never delivers to the context that posted; a page must
@@ -176,3 +207,7 @@ port against 28 recorded verdicts (2026-11).
   extension's modules.
 - Unit tests: a `BroadcastChannel` keeps Node alive unless `unref()`'d
   (handled in `db.js`).
+
+## Git worktrees
+
+- After a branch is merged, remove its worktree with `git worktree remove <path>`, then run `git worktree prune`. This includes agent worktrees under `.claude/worktrees/`. Don't leave finished worktrees behind: each one holds its own full copy of the project's dependencies.

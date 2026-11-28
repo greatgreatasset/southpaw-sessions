@@ -1,6 +1,7 @@
 // Toolbar popup: save the current tabs, reopen a saved session.
 import { isSavableTab } from '../lib/capture.js';
 import * as db from '../lib/db.js';
+import { ext } from '../lib/ext.js';
 import { KIND, formatAgo, formatDateTime, plural } from '../lib/model.js';
 import { call } from '../lib/rpc.js';
 import { restoreSessions, trashSessions } from '../lib/sessions.js';
@@ -21,6 +22,9 @@ const state = {
   windowId: /** @type {number | undefined} */ (undefined),
   highlighted: /** @type {number[]} */ ([]),
   confirmId: /** @type {string | null} */ (null),
+  /** Sessions whose tab list is shown, and the windows read for them. */
+  expanded: /** @type {Set<string>} */ (new Set()),
+  tabs: /** @type {Map<string, import('../lib/model.js').Win[]>} */ (new Map()),
 };
 
 init().catch((e) => notice(String(e?.message ?? e), 'error'));
@@ -43,8 +47,8 @@ async function init() {
   });
 
   const [win, tabs, settings] = await Promise.all([
-    browser.windows.getCurrent(),
-    browser.tabs.query({}),
+    ext.windows.getCurrent(),
+    ext.tabs.query({}),
     getSettings(),
   ]);
   state.windowId = win.id;
@@ -52,11 +56,16 @@ async function init() {
   renderScope(win, tabs);
 
   await reload();
-  db.onChange(() => reload());
+  db.onChange((what) => reload(what));
+  // Pull any sessions saved in another browser (non-blocking; db.onChange refreshes).
+  call('syncIfChanged').catch(() => {});
 }
 
-async function reload() {
+/** @param {string} [what] the change that caused it, when another page made it */
+async function reload(what) {
   state.metas = await db.listMeta();
+  // Autosave writes arrive every few seconds and never touch a saved session.
+  if (what !== 'auto') await loadTabs([...state.expanded]);
   renderRecover();
   renderList();
   renderFooter();
@@ -127,13 +136,13 @@ function notice(text, kind = 'info', action) {
 async function renderRecover() {
   const el = $('recover');
   const previous = state.metas.filter((m) => m.kind === KIND.PREVIOUS).sort((a, b) => b.createdAt - a.createdAt)[0];
-  const { recoverDismissed } = await browser.storage.local.get('recoverDismissed');
+  const { recoverDismissed } = await ext.storage.local.get('recoverDismissed');
   if (!previous || recoverDismissed === previous.id) {
     el.hidden = true;
     return;
   }
   const dismiss = async () => {
-    await browser.storage.local.set({ recoverDismissed: previous.id });
+    await ext.storage.local.set({ recoverDismissed: previous.id });
     el.hidden = true;
   };
   fill(el,
@@ -158,8 +167,11 @@ function filtered() {
 
 function renderList() {
   const list = filtered();
-  const ul = clear($('sessions'));
-  for (const m of list.slice(0, state.shown)) add(ul, state.confirmId === m.id ? confirmRow(m) : sessionRow(m));
+  const ul = $('sessions');
+  const top = ul.scrollTop;
+  clear(ul);
+  for (const m of list.slice(0, state.shown)) add(ul, sessionItem(m));
+  ul.scrollTop = top;
 
   const empty = $('empty');
   const savedCount = state.metas.filter((m) => m.kind === KIND.SAVED && !m.deletedAt).length;
@@ -173,25 +185,79 @@ function renderList() {
   }
 }
 
-function sessionRow(m) {
+/** One session: its row, and under it the tab titles while it is expanded. */
+function sessionItem(m) {
+  const expanded = state.expanded.has(m.id);
+  return h('li', { class: expanded ? 'item expanded' : 'item', dataset: { id: m.id } },
+    state.confirmId === m.id ? confirmRow(m) : sessionRow(m, expanded),
+    expanded && tabList(state.tabs.get(m.id) ?? []),
+  );
+}
+
+function sessionRow(m, expanded) {
   const sub = [formatDateTime(m.createdAt), plural(m.tabCount, 'tab')];
   if (m.windowCount > 1) sub.push(`${m.windowCount} windows`);
-  return h('li', { class: 'row' },
-    h('button', { class: 'row-main', type: 'button', title: 'Open in a new window', onclick: () => requestOpen(m) },
-      h('span', { class: 'name' }, m.name),
-      h('span', { class: 'sub' }, sub.join(' · ')),
+  return h('div', { class: 'row' },
+    h('button', {
+      class: 'row-main', type: 'button', 'aria-expanded': String(expanded),
+      title: expanded ? 'Hide its tabs' : 'Show its tabs',
+      onclick: () => toggle(m.id).catch((e) => notice(String(e?.message ?? e), 'error')),
+    },
+      icon(expanded ? 'down' : 'right', 14),
+      h('span', { class: 'txt' },
+        h('span', { class: 'name' }, m.name),
+        h('span', { class: 'sub' }, sub.join(' · ')),
+      ),
     ),
     h('span', { class: 'row-actions' },
       iconButton('plus', 'Add its tabs to this window', () => open(m.id, 'current-window')),
       iconButton('edit', 'View and edit', () => openManager(`#s/${m.id}`)),
       iconButton('trash', 'Move to trash', () => trash(m), 'danger'),
     ),
+    iconButton('open', 'Open in a new window', () => requestOpen(m), 'row-open'),
   );
+}
+
+/** @param {import('../lib/model.js').Win[]} windows  windows that have tabs */
+function tabList(windows) {
+  if (!windows.length) return h('div', { class: 'tabs' }, h('div', { class: 'none' }, 'No tabs in this session.'));
+  const several = windows.length > 1;
+  return h('div', { class: 'tabs' }, windows.map((w, i) => [
+    several && h('div', { class: 'win' }, `${w.label || `Window ${i + 1}`} · ${plural(w.tabs.length, 'tab')}`),
+    h('ul', null, w.tabs.map((t) =>
+      h('li', { title: t.title ? `${t.title}\n${t.url}` : t.url }, t.title || t.url))),
+  ]));
+}
+
+/** Read the windows of these sessions; one that no longer exists is collapsed. */
+async function loadTabs(ids) {
+  await Promise.all(ids.map(async (id) => {
+    const session = await db.getSession(id);
+    if (session) {
+      state.tabs.set(id, session.windows.filter((w) => w.tabs?.length));
+    } else {
+      state.tabs.delete(id);
+      state.expanded.delete(id);
+    }
+  }));
+}
+
+async function toggle(id) {
+  if (state.expanded.delete(id)) {
+    state.tabs.delete(id);
+  } else {
+    await loadTabs([id]);
+    if (state.tabs.has(id)) state.expanded.add(id);
+  }
+  renderList();
+  // The list was rebuilt: keep the keyboard focus on the row that was toggled.
+  const item = [...$('sessions').children].find((li) => /** @type {HTMLElement} */ (li).dataset.id === id);
+  /** @type {HTMLElement | null | undefined} */ (item?.querySelector('.row-main'))?.focus();
 }
 
 function confirmRow(m) {
   const cancel = () => { state.confirmId = null; renderList(); };
-  return h('li', { class: 'row confirm' },
+  return h('div', { class: 'row confirm' },
     h('span', { class: 'q' }, `Open ${plural(m.tabCount, 'tab')}?`),
     h('button', { class: 'btn small primary', type: 'button', autofocus: true, onclick: () => open(m.id, 'new-window') }, 'Open'),
     h('button', { class: 'btn small', type: 'button', onclick: cancel }, 'Cancel'),
@@ -211,8 +277,8 @@ function requestOpen(m) {
 function open(sessionId, mode) {
   // Fire and close: the background script does the work, and a new window
   // taking focus would close this popup mid-way anyway.
-  browser.runtime.sendMessage({ cmd: 'open', sessionId, mode, windowId: state.windowId }).catch(() => {});
-  setTimeout(() => window.close(), 60);
+  ext.runtime.sendMessage({ cmd: 'open', sessionId, mode, windowId: state.windowId }).catch(() => {});
+  setTimeout(() => window.close(), 120);
 }
 
 async function trash(m) {
@@ -243,14 +309,14 @@ function renderFooter() {
 // ---- manager page ----------------------------------------------------------------
 
 async function openManager(hash = '') {
-  const base = browser.runtime.getURL('pages/manager.html');
-  const tabs = await browser.tabs.query({});
+  const base = ext.runtime.getURL('pages/manager.html');
+  const tabs = await ext.tabs.query({});
   const existing = tabs.find((t) => t.url?.startsWith(base));
   if (existing) {
-    await browser.tabs.update(existing.id, hash ? { active: true, url: base + hash } : { active: true });
-    await browser.windows.update(existing.windowId, { focused: true });
+    await ext.tabs.update(existing.id, hash ? { active: true, url: base + hash } : { active: true });
+    await ext.windows.update(existing.windowId, { focused: true });
   } else {
-    await browser.tabs.create({ url: base + hash });
+    await ext.tabs.create({ url: base + hash });
   }
   window.close();
 }

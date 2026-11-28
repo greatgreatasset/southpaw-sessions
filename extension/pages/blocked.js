@@ -1,5 +1,5 @@
 // Placeholder shown in place of a saved tab whose address (file:, about:config,
-// …) Firefox refuses to open on an extension's behalf.
+// …) the browser refuses to open on an extension's behalf.
 const params = new URLSearchParams(location.search);
 const url = params.get('u') ?? '';
 const title = params.get('t') || url || 'Saved address';

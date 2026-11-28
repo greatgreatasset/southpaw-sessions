@@ -130,6 +130,9 @@ try {
   await driver.get(`${BASE}/popup/popup.html`);
   await until(async () => (await driver.findElements(By.css('#sessions .row'))).length > 3);
   await shot('15-popup');
+  await driver.findElement(By.xpath("//*[@id='sessions']//button[contains(., 'Keyboard build research')]")).click();
+  await until(() => exists('#sessions .tabs li'));
+  await shot('16-popup-expanded');
 } finally {
   await driver.quit();
   cleanup(tmp);

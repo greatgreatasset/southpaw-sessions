@@ -9,6 +9,7 @@
 // state and the actual tabs, so a reload is always a no-op.
 import { captureWindows } from './capture.js';
 import * as db from './db.js';
+import { ext } from './ext.js';
 import { CURRENT_ID, KIND, cloneWindows, contentSignature, countTabs, formatDateTime, newId, plural, urlBagSignature } from './model.js';
 import { getSettings } from './settings.js';
 import { isMeaningfulUrl } from './url.js';
@@ -42,9 +43,9 @@ async function pruneKind(kind, keep) {
  * @returns {Promise<{newRun: boolean, promoted: boolean}>}
  */
 export async function beginRun() {
-  const { runId } = await browser.storage.session.get('runId');
+  const { runId } = await ext.storage.session.get('runId');
   if (runId) return { newRun: false, promoted: false };
-  await browser.storage.session.set({ runId: newId() });
+  await ext.storage.session.set({ runId: newId() });
 
   const settings = await getSettings();
   const cur = await db.getSession(CURRENT_ID);
@@ -100,7 +101,7 @@ export async function snapshot() {
   if (live.pending && now - lastWriteAt < 30000) return 'pending';
 
   const sig = fullSignature(live.windows);
-  const { lastCheckpointAt = 0, lastCheckpointSig = '' } = await browser.storage.local.get(['lastCheckpointAt', 'lastCheckpointSig']);
+  const { lastCheckpointAt = 0, lastCheckpointSig = '' } = await ext.storage.local.get(['lastCheckpointAt', 'lastCheckpointSig']);
   const pages = contentSignature(live.windows);
   const checkpointDue =
     settings.keepCheckpoints > 0 &&
@@ -128,7 +129,7 @@ export async function snapshot() {
       createdAt: now,
       windows: cloneWindows(live.windows),
     });
-    await browser.storage.local.set({ lastCheckpointAt: now, lastCheckpointSig: pages });
+    await ext.storage.local.set({ lastCheckpointAt: now, lastCheckpointSig: pages });
     await pruneKind(KIND.CHECKPOINT, settings.keepCheckpoints);
   }
   return 'saved';
@@ -144,7 +145,7 @@ export async function recordClosedWindow(windowId) {
   const settings = await getSettings();
   if (!settings.autosave || settings.keepClosed <= 0) return false;
 
-  const remaining = await browser.windows.getAll({ windowTypes: ['normal'] });
+  const remaining = await ext.windows.getAll({ windowTypes: ['normal'] });
   if (!remaining.length) return false; // the browser itself is exiting
 
   const cur = await db.getSession(CURRENT_ID);

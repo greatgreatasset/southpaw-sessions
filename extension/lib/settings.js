@@ -1,4 +1,5 @@
-// User settings, kept in browser.storage.local under one key.
+// User settings, kept in storage.local under one key.
+import { ext } from './ext.js';
 
 /**
  * @typedef {object} Settings
@@ -18,6 +19,7 @@
  * @property {number} trashDays
  * @property {boolean} checkOtherSites
  * @property {number} checkConcurrency
+ * @property {boolean} syncEnabled
  */
 
 /** @type {Readonly<Settings>} */
@@ -49,6 +51,9 @@ export const DEFAULTS = Object.freeze({
   // Dead-link checker
   checkOtherSites: false, // opt-in: check arbitrary sites (404/410 only)
   checkConcurrency: 6,
+
+  // Local cross-browser sync (Native Messaging host)
+  syncEnabled: false,
 });
 
 const KEY = 'settings';
@@ -101,14 +106,14 @@ export function sanitizeFolder(name) {
 
 /** @returns {Promise<Settings>} */
 export async function getSettings() {
-  const stored = await browser.storage.local.get(KEY);
+  const stored = await ext.storage.local.get(KEY);
   return sanitizeSettings(stored[KEY]);
 }
 
 /** @param {Partial<Settings>} patch @returns {Promise<Settings>} */
 export async function setSettings(patch) {
   const next = sanitizeSettings({ ...(await getSettings()), ...patch });
-  await browser.storage.local.set({ [KEY]: next });
+  await ext.storage.local.set({ [KEY]: next });
   return next;
 }
 
@@ -117,6 +122,6 @@ export function onSettingsChanged(listener) {
   const handler = (changes, area) => {
     if (area === 'local' && changes[KEY]) listener(sanitizeSettings(changes[KEY].newValue));
   };
-  browser.storage.onChanged.addListener(handler);
-  return () => browser.storage.onChanged.removeListener(handler);
+  ext.storage.onChanged.addListener(handler);
+  return () => ext.storage.onChanged.removeListener(handler);
 }

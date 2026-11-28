@@ -4,6 +4,7 @@ import { dismissBackupWarning, getBackupState } from '../lib/backup.js';
 import { isSavableTab } from '../lib/capture.js';
 import * as db from '../lib/db.js';
 import { buildExport, toUrlList } from '../lib/export.js';
+import { ext, isFirefox } from '../lib/ext.js';
 import { buildLibrary, buildSessionRows, filterRows, isLibrarySession, sortRows } from '../lib/library.js';
 import { coverage, newJob, runChecks } from '../lib/linkcheck/checker.js';
 import { KIND, defaultSessionName, formatAgo, formatDate, formatDateTime, plural } from '../lib/model.js';
@@ -713,7 +714,7 @@ async function deleteSnapshot(s) {
 }
 
 async function saveDialog() {
-  const [win, tabs] = await Promise.all([browser.windows.getCurrent(), browser.tabs.query({})]);
+  const [win, tabs] = await Promise.all([ext.windows.getCurrent(), ext.tabs.query({})]);
   const real = tabs.filter((t) => isSavableTab(t) && (state.settings.savePrivate || !t.incognito));
   const all = real.length;
   const here = real.filter((t) => t.windowId === win.id).length;
@@ -785,14 +786,26 @@ function renderCheckUi() {
 
 async function startCheck() {
   if (state.job.running) return;
-  // Must be the first await of the click handler: Firefox only lets a
-  // permission prompt open directly from user input.
+  // On Firefox, permissions.request() must be the first await of the click
+  // handler (user activation does not survive an earlier await). On Chromium,
+  // host_permissions are granted on install so check contains() first.
   const origins = state.settings.checkOtherSites ? ['<all_urls>'] : CHECK_ORIGINS;
   let granted = false;
-  try {
-    granted = await browser.permissions.request({ origins });
-  } catch {
-    granted = await browser.permissions.contains({ origins }).catch(() => false);
+  if (isFirefox) {
+    try {
+      granted = await ext.permissions.request({ origins });
+    } catch {
+      granted = await ext.permissions.contains({ origins }).catch(() => false);
+    }
+  } else {
+    granted = await ext.permissions.contains({ origins }).catch(() => false);
+    if (!granted) {
+      try {
+        granted = await ext.permissions.request({ origins });
+      } catch {
+        granted = false;
+      }
+    }
   }
   if (!granted) {
     toast('Checking links needs permission to contact those sites.', { kind: 'error' });
@@ -927,7 +940,7 @@ async function init() {
     renderSidebar();
   });
 
-  const [settings, win] = await Promise.all([getSettings(), browser.windows.getCurrent()]);
+  const [settings, win] = await Promise.all([getSettings(), ext.windows.getCurrent()]);
   state.settings = settings;
   state.windowId = win.id;
   await loadAll();
@@ -950,12 +963,25 @@ async function init() {
     else renderSidebar();
   }, 500);
   db.onChange((what) => (what === 'auto' ? reloadAuto() : what === 'undo' ? null : reloadLibrary()));
-  browser.storage.onChanged.addListener((changes, area) => {
+  ext.storage.onChanged.addListener((changes, area) => {
     if (area === 'local' && changes.backupState) renderBanner();
   });
 
   // Ask the browser not to evict this data under storage pressure.
   navigator.storage?.persist?.().catch(() => {});
+
+  // Pull cross-browser sync updates on load and when switching back to this tab.
+  let lastSyncCheck = 0;
+  const checkSync = () => {
+    const now = Date.now();
+    if (now - lastSyncCheck < 2000) return;
+    lastSyncCheck = now;
+    call('syncIfChanged').catch(() => {});
+  };
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') checkSync();
+  });
+  checkSync();
 
   await renderBanner();
   await onRoute();

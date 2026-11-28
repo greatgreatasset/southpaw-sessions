@@ -1,9 +1,11 @@
 // Settings dialog. Every control saves immediately.
 import { buildBackup, getBackupState, serializeBackup } from '../lib/backup.js';
 import * as db from '../lib/db.js';
+import { ext, isFirefox } from '../lib/ext.js';
 import { formatDateTime, plural } from '../lib/model.js';
 import { call } from '../lib/rpc.js';
 import { getSettings, setSettings } from '../lib/settings.js';
+import { getSyncState } from '../lib/sync.js';
 import { add, clear, confirmDialog, downloadBlob, fill, h, openDialog, toast } from '../ui/dom.js';
 
 const formatBytes = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
@@ -89,6 +91,47 @@ export async function openSettingsDialog({ onImport }) {
       },
     }, 'Download a copy…');
 
+    // ---- cross-browser sync ----
+    const syncStatus = h('div', { class: 'set-status' });
+    const syncNowBtn = /** @type {HTMLButtonElement} */ (h('button', {
+      class: 'btn', type: 'button', disabled: !settings.syncEnabled,
+      onclick: async () => {
+        syncNowBtn.disabled = true;
+        try {
+          const res = await call('syncNow');
+          if (res.ok) {
+            const note = res.pulled && res.pushed ? 'Synced (merged changes).'
+              : res.pulled ? 'Synced (pulled updates from other browser).'
+              : res.pushed ? 'Synced (pushed changes).'
+              : 'Already up to date.';
+            toast(note, { ms: 4000 });
+          } else {
+            toast(`Sync failed: ${res.error || 'unknown error'}`, { kind: 'error' });
+          }
+        } catch (e) {
+          toast(String(/** @type {any} */ (e)?.message ?? e), { kind: 'error' });
+        }
+        syncNowBtn.disabled = !settings.syncEnabled;
+        refreshSyncStatus();
+      },
+    }, 'Sync now'));
+    const refreshSyncStatus = async () => {
+      const st = await getSyncState();
+      clear(syncStatus);
+      syncStatus.className = 'set-status';
+      if (st.lastAt && st.file) {
+        const countText = st.counts ? ` (${plural(st.counts.sessions, 'session')})` : '';
+        add(syncStatus, `Last synced: ${formatDateTime(st.lastAt)}${countText} — ${st.file}`);
+      } else if (settings.syncEnabled) {
+        add(syncStatus, 'Waiting for first sync…');
+      } else {
+        add(syncStatus, 'Run install-sync.bat once to connect Firefox and Chromium browsers on this machine.');
+      }
+      if (st.lastError) add(syncStatus, h('div', { class: 'set-status err' }, `Last sync failed — ${st.lastError}`));
+      syncNowBtn.disabled = !settings.syncEnabled;
+    };
+    refreshSyncStatus();
+
     // ---- housekeeping ----
     const tombInfo = h('span', { class: 'lbl' });
     const forget = /** @type {HTMLButtonElement} */ (h('button', {
@@ -112,7 +155,7 @@ export async function openSettingsDialog({ onImport }) {
         : 'No deleted links are being remembered.';
       forget.disabled = !c.tombstones;
       const est = await navigator.storage?.estimate?.().catch(() => null);
-      about.textContent = `Southpaw Sessions ${browser.runtime.getManifest().version} · ${plural(c.checks, 'dead-link verdict')} cached`
+      about.textContent = `Southpaw Sessions ${ext.runtime.getManifest().version} · ${plural(c.checks, 'dead-link verdict')} cached`
         + (est?.usage ? ` · ${formatBytes(est.usage)} stored in this browser profile` : '');
     };
     refreshCounts();
@@ -135,7 +178,9 @@ export async function openSettingsDialog({ onImport }) {
           'Opened sessions use almost no memory until you visit their tabs. Pinned tabs always load.'),
         number('confirmOpenOver', 'Ask before opening more than', { min: 0, max: 100000, unit: 'tabs (0 = never ask)' }),
         toggle('savePrivate', 'Include tabs from private windows',
-          'Also requires “Run in Private Windows” to be allowed for this extension in about:addons.')),
+          isFirefox
+            ? 'Also requires “Run in Private Windows” to be allowed for this extension in about:addons.'
+            : 'Also requires “Allow in Incognito” to be turned on for this extension in your browser’s extension settings.')),
 
       h('section', null,
         h('h3', null, 'File backups'),
@@ -150,13 +195,39 @@ export async function openSettingsDialog({ onImport }) {
           h('button', { class: 'btn', type: 'button', onclick: () => { close(); onImport(); } }, 'Restore from a backup…'))),
 
       h('section', null,
+        h('h3', null, 'Sync across browsers'),
+        toggle('syncEnabled', 'Sync library across browsers on this computer',
+          'Shares saved sessions, trash, removed links and dead-link verdicts between Firefox and Chromium browsers through one local file — no cloud, no background server. Automatic snapshots and settings stay per browser.',
+          async (on) => {
+            if (!on) {
+              syncNowBtn.disabled = true;
+              return true;
+            }
+            const ping = await call('syncPing').catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
+            if (!ping.ok) {
+              toast(`Sync host not reachable — run install-sync.bat first. (${ping.error})`, { kind: 'error', ms: 8000 });
+              clear(syncStatus);
+              add(syncStatus, h('div', { class: 'set-status err' }, `Could not reach sync host — ${ping.error}. Run install-sync.bat first.`));
+              return false;
+            }
+            syncNowBtn.disabled = false;
+            // Kick off an immediate merge right after saving the setting.
+            setTimeout(() => {
+              call('syncNow').then(() => refreshSyncStatus(), () => refreshSyncStatus());
+            }, 50);
+            return true;
+          }),
+        syncStatus,
+        h('div', { class: 'row-inline' }, syncNowBtn)),
+
+      h('section', null,
         h('h3', null, 'Dead-link checking'),
         toggle('checkOtherSites', 'Also check websites other than YouTube and Imgur',
-          'Only a clear “not found” (404/410) counts as dead; anything uncertain stays marked “?”. Firefox will ask for permission to contact all websites.',
+          'Only a clear “not found” (404/410) counts as dead; anything uncertain stays marked “?”. Your browser will ask for permission to contact all websites.',
           async (on) => {
             if (!on) return true;
             try {
-              return await browser.permissions.request({ origins: ['<all_urls>'] });
+              return await ext.permissions.request({ origins: ['<all_urls>'] });
             } catch {
               return false;
             }

@@ -1,8 +1,8 @@
 {
   "name": "southpaw-sessions",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "Firefox session manager with a built-in link library: save, restore, prune, and dead-link-check every tab you have ever saved.",
+  "description": "Firefox and Chromium session manager with a built-in link library: save, restore, prune, and dead-link-check every tab you have ever saved.",
   "type": "module",
   "engines": {
     "node": ">=22"
@@ -12,10 +12,20 @@
     "check": "tsc -p .",
     "lint": "web-ext lint -s extension --self-hosted",
     "start": "web-ext run -s extension",
-    "build": "web-ext build -s extension -a dist --overwrite-dest",
+    "build": "npm run build:firefox && npm run build:chromium",
+    "build:firefox": "web-ext build -s extension -a dist --overwrite-dest",
+    "build:chromium": "node tools/build-chromium.mjs",
+    "icons": "node tools/build-icons.mjs",
+    "sync:install": "node native/install.mjs",
+    "sync:status": "node native/install.mjs --status",
+    "sync:uninstall": "node native/install.mjs --uninstall",
     "sign": "web-ext sign -s extension -a dist --channel unlisted",
     "release": "node tools/release.mjs",
     "e2e": "node tests/e2e/run.mjs",
+    "e2e:chromium": "node tests/e2e/run.mjs --browser=chromium",
+    "e2e:edge": "node tests/e2e/run.mjs --browser=edge",
+    "e2e:sync": "node tests/e2e/sync.mjs",
+    "e2e:all": "node tests/e2e/run.mjs --browser=firefox && node tests/e2e/run.mjs --browser=chromium && node tests/e2e/sync.mjs",
     "migrate:analyzer": "node tools/export-analyzer-state.mjs"
   },
   "devDependencies": {
